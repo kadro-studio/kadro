@@ -146,6 +146,74 @@ function kw_validate_template(array $v): ?string {
 			return 'Invalid LUT inside the template';
 		}
 	}
+	return kw_validate_template_clips($p['tracks']);
+}
+
+/** A plain finite number (JSON 1 or 1.5; never "1", true or null). */
+function kw_is_number($x): bool {
+	return (is_int($x) || is_float($x)) && is_finite((float) $x);
+}
+
+/**
+ * The clip values the app writes into ffmpeg's filter text when it exports.
+ * Kadro up to 0.4.1 put the EQ gains there as they came, so text in them
+ * could add filters of its own on the computer that exports the template:
+ * only plain numbers are accepted. The other values that reach ffmpeg are
+ * checked too, so a broken template is refused here instead of at export.
+ */
+function kw_validate_template_clips(array $tracks): ?string {
+	foreach ($tracks as $t) {
+		if (!is_array($t) || (array_key_exists('clips', $t) && !is_array($t['clips']))) {
+			return 'Invalid track in the template';
+		}
+		if (array_key_exists('volume', $t) && !kw_is_number($t['volume'])) {
+			return 'Invalid number in the template';
+		}
+		foreach ($t['clips'] ?? [] as $c) {
+			if (!is_array($c)) {
+				return 'Invalid clip in the template';
+			}
+			foreach (['start', 'duration', 'in', 'speed', 'volume', 'fadeIn', 'fadeOut'] as $k) {
+				if (array_key_exists($k, $c) && !kw_is_number($c[$k])) {
+					return 'Invalid number in the template';
+				}
+			}
+			foreach (['fadeInCurve', 'fadeOutCurve'] as $k) {
+				if (array_key_exists($k, $c) && !is_string($c[$k])) {
+					return 'Invalid fade in the template';
+				}
+			}
+			if (array_key_exists('audioFx', $c)) {
+				$fx = $c['audioFx'];
+				if (!is_array($fx)) {
+					return 'Invalid sound settings in the template';
+				}
+				foreach (['low', 'mid', 'high'] as $k) {
+					if (array_key_exists($k, $fx) && (!kw_is_number($fx[$k]) || abs($fx[$k]) > 48)) {
+						return 'Invalid sound settings in the template';
+					}
+				}
+				if (array_key_exists('compressor', $fx) && !is_bool($fx['compressor'])) {
+					return 'Invalid sound settings in the template';
+				}
+			}
+			if (array_key_exists('keyframes', $c)) {
+				if (!is_array($c['keyframes'])) {
+					return 'Invalid keyframes in the template';
+				}
+				foreach ($c['keyframes'] as $list) {
+					if (!is_array($list)) {
+						return 'Invalid keyframes in the template';
+					}
+					foreach ($list as $key) {
+						if (!is_array($key) || !kw_is_number($key['t'] ?? null) || !kw_is_number($key['v'] ?? null)) {
+							return 'Invalid keyframes in the template';
+						}
+					}
+				}
+			}
+		}
+	}
 	return null;
 }
 
