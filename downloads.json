@@ -6689,6 +6689,68 @@
      "other": 0
     }
    }
+  },
+  {
+   "at": "2026-12-06T07:16:16.712Z",
+   "since": "2026-12-05T23:07:53Z",
+   "counts": {
+    "v0.4.1": {
+     "setup": 1277,
+     "portable": 412,
+     "updates": 2687,
+     "blockmap": 5,
+     "other": 0
+    },
+    "v0.4.0": {
+     "setup": 4,
+     "portable": 7,
+     "updates": 3,
+     "blockmap": 0,
+     "other": 0
+    },
+    "v0.3.0": {
+     "setup": 7,
+     "portable": 2,
+     "updates": 8,
+     "blockmap": 2,
+     "other": 0
+    },
+    "v0.2.1": {
+     "setup": 1,
+     "portable": 1,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    },
+    "v0.2.0": {
+     "setup": 0,
+     "portable": 0,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    },
+    "animate-v0.2.0": {
+     "setup": 7,
+     "portable": 0,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    },
+    "v0.1.1": {
+     "setup": 7,
+     "portable": 6,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    },
+    "v0.1.0": {
+     "setup": 7,
+     "portable": 3,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    }
+   }
   }
  ]
 }
