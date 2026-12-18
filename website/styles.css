@@ -1963,3 +1963,4 @@ button.btn:disabled {
 .warn-link { margin-top: 6px; }
 .warn-link a { text-decoration: underline; text-underline-offset: 2px; }
 .warn-link a:hover { color: var(--text); }
+#faq-warning { scroll-margin-top: 88px; }
