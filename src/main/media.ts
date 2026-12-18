@@ -5,6 +5,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ffmpegPath, ffprobePath, hwEncoders, run, tailLog } from './ffmpeg';
+// Every path from the renderer goes through localInput first: ffmpeg opens addresses as well as files.
+import { localInput } from './paths';
+import { renameRetrying } from './fsretry';
+import { LATE_SOUND, soundLead, soundSeek } from './timewarp';
+import { smoothCopySpan, usableLength } from '../shared/smoothCopy';
 import {
   WAVEFORM_RATE,
   type DenoiseOptions,
@@ -66,6 +71,7 @@ interface FfStream {
 }
 
 export async function probe(file: string): Promise<MediaProbe> {
+  localInput(file);
   const st = await fs.promises.stat(file);
   const r = await run(ffprobePath(), ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', file]);
   if (r.code !== 0) throw new Error(tailLog(r.stderr) || 'ffprobe failed');
@@ -90,6 +96,8 @@ export async function probe(file: string): Promise<MediaProbe> {
   let duration = Number(info.format?.duration ?? v?.duration ?? a?.duration ?? 0);
   if (!Number.isFinite(duration)) duration = 0;
   if (kind === 'image') duration = 0;
+  // ffprobe gives a GIF no duration: an animated one lasts as long as its frames do (a single frame stays a still).
+  if (kind === 'video' && !(duration > 0) && v?.codec_name === 'gif') duration = await gifLength(file, info.format?.format_name === 'gif');
 
   let fps = parseRate(v?.avg_frame_rate) || parseRate(v?.r_frame_rate);
   if (!Number.isFinite(fps) || fps <= 0 || fps > 240) fps = 30;
@@ -113,7 +121,36 @@ export async function probe(file: string): Promise<MediaProbe> {
   };
 }
 
+/**
+ * Seconds an animated GIF plays (its frames' delays together, as ffmpeg reads them), or 0 for a GIF
+ * of one frame and when its frames cannot be read. The GIF demuxer of this ffprobe (4.0) turns a delay
+ * under 2 hundredths into 10; the app's ffmpeg (6.1), which makes the proxy and decodes the GIF for the
+ * export, the still and the reverse, keeps 1 hundredth and turns only 0 into 10. '-min_delay 1' makes
+ * ffprobe count as that ffmpeg plays (`gifDemuxer`: the file is a GIF, the only demuxer with the option).
+ */
+async function gifLength(file: string, gifDemuxer: boolean): Promise<number> {
+  const r = await run(ffprobePath(), [
+    '-v', 'error', ...(gifDemuxer ? ['-min_delay', '1'] : []),
+    '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,duration_time', '-of', 'json', file,
+  ]);
+  if (r.code !== 0) return 0;
+  try {
+    const packets = (JSON.parse(r.stdout.toString()) as { packets?: { pts_time?: string; duration_time?: string }[] }).packets ?? [];
+    if (packets.length < 2) return 0;
+    let end = 0;
+    for (const p of packets) {
+      const at = Number(p.pts_time);
+      const length = Number(p.duration_time);
+      if (Number.isFinite(at)) end = Math.max(end, at + (Number.isFinite(length) && length > 0 ? length : 0));
+    }
+    return end;
+  } catch {
+    return 0;
+  }
+}
+
 export async function thumbnail(file: string, kind: MediaKind, duration: number): Promise<string | null> {
+  localInput(file);
   if (kind === 'audio') return null;
   const out = await cachePath(file, '.thumb.jpg');
   if (exists(out)) return out;
@@ -129,6 +166,7 @@ const STRIP_TILE_H = 72;
 const STRIP_MAX_TILES = 120;
 
 export async function filmstrip(file: string, width: number, height: number, duration: number): Promise<FilmstripInfo | null> {
+  localInput(file);
   if (!(duration > 0) || !width || !height) return null;
   const tileH = STRIP_TILE_H;
   const tileW = Math.max(32, Math.min(256, Math.round((tileH * width) / height / 2) * 2));
@@ -159,6 +197,7 @@ const WAVE_SAMPLE_RATE = 4000;
 
 /** Peak amplitude envelope, WAVEFORM_RATE values per second, 0..255. */
 export async function waveform(file: string): Promise<Uint8Array | null> {
+  localInput(file);
   const out = await cachePath(file, '.peaks');
   if (exists(out)) return new Uint8Array(await fs.promises.readFile(out));
 
@@ -201,11 +240,21 @@ export async function waveform(file: string): Promise<Uint8Array | null> {
   return data;
 }
 
-/** Mono 16 kHz float PCM of a source range, for speech recognition. */
+/**
+ * Mono 16 kHz float PCM of a source range, for speech recognition and the beat search. It is read as
+ * the export reads a clip's sound (soundSeek): a WebM from its very start without '-ss', so its
+ * beats land where they are heard, and sound that starts later in the file than the range (soundLead)
+ * after silence up to where it starts, so its beats and words keep their times. Every other read is
+ * exactly as before.
+ */
 export async function readPcm(file: string, start: number, duration: number): Promise<Float32Array> {
+  localInput(file);
+  const from = Math.max(0, start);
+  const late = (await soundLead(file)) - from > LATE_SOUND;
   const r = await run(ffmpegPath(), [
     '-hide_banner', '-loglevel', 'error',
-    '-ss', Math.max(0, start).toFixed(6), '-t', Math.max(0.01, duration).toFixed(6), '-i', file,
+    ...soundSeek(file, from), '-t', Math.max(0.01, duration).toFixed(6), '-i', file,
+    ...(late ? ['-af', 'aresample=async=1:first_pts=0'] : []),
     '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le', 'pipe:1',
   ]);
   if (r.code !== 0) throw new Error(tailLog(r.stderr) || 'Audio extraction failed');
@@ -231,7 +280,7 @@ export async function modelCacheGet(url: string): Promise<Uint8Array | null> {
 export async function modelCachePut(url: string, data: Uint8Array): Promise<void> {
   const file = modelFile(url);
   await fs.promises.writeFile(`${file}.part`, data);
-  await fs.promises.rename(`${file}.part`, file);
+  await renameRetrying(`${file}.part`, file);
 }
 
 /** Unique path for generated files (AI results and similar). */
@@ -242,20 +291,144 @@ export async function workPath(name: string): Promise<string> {
   return path.join(dir, `${Date.now().toString(36)}-${safe}`);
 }
 
-/** Full-resolution still of one source frame (freeze frames). */
+/**
+ * The matrix the app reads a video's YUV with, the rule of yuvMatrix in engine/exporter.ts: the
+ * file's tag when it has one, otherwise BT.709 from 720 lines up and BT.601 below.
+ */
+export function appMatrix(info: Pick<MediaProbe, 'colorSpace' | 'height'>): 'bt709' | 'bt601' | 'bt2020' {
+  const cs = info.colorSpace ?? '';
+  if (cs === 'bt709') return 'bt709';
+  if (cs.startsWith('bt2020')) return 'bt2020';
+  if (cs === 'bt470bg' || cs === 'smpte170m' || cs === 'fcc') return 'bt601';
+  return info.height >= 720 ? 'bt709' : 'bt601';
+}
+
+/** The decoder that keeps a VP8/VP9 picture's alpha (ffmpeg's own ones drop it), as the export's decoder picks it. */
+function alphaDecoder(info: Pick<MediaProbe, 'hasAlpha' | 'videoCodec'> | null): string[] {
+  if (!info?.hasAlpha) return [];
+  if (info.videoCodec === 'vp9') return ['-c:v', 'libvpx-vp9'];
+  if (info.videoCodec === 'vp8') return ['-c:v', 'libvpx'];
+  return [];
+}
+
+/** How many frames seesThrough looks at, and how wide (wider pictures are shrunk by averaging). */
+const SEE_FRAMES = 300;
+const SEE_WIDTH = 160;
+/** seesThrough's answers, by version of a file. */
+const seen = new Map<string, Promise<boolean>>();
+
+/**
+ * Whether a picture lets what is under it show through: some pixel of its first SEE_FRAMES frames is not
+ * fully opaque. probe() marks every GIF as transparent (its decoder always gives BGRA), yet most GIFs are
+ * opaque, and one whose later frames are clear only where the frame before stays shows no clear pixel
+ * either; the tools that bake an opaque copy ask about a GIF only when this says yes. A shrunk square
+ * with a clear pixel in it stays under 255, and ffmpeg stops at the first one found. No for a file
+ * without alpha and one that cannot be read. Each version of a file is looked at once.
+ */
+export async function seesThrough(file: string): Promise<boolean> {
+  localInput(file);
+  let key: string;
+  try {
+    key = await cacheKey(file);
+  } catch {
+    return false;
+  }
+  let answer = seen.get(key);
+  if (!answer) {
+    answer = (async () => {
+      const info = await probe(file).catch(() => null);
+      if (!info?.hasAlpha) return false;
+      let clear = false;
+      const stop = new AbortController();
+      await run(
+        ffmpegPath(),
+        [
+          '-hide_banner', '-loglevel', 'error', ...alphaDecoder(info), '-i', file,
+          '-map', '0:v:0', '-frames:v', String(SEE_FRAMES),
+          '-vf', `format=rgba,alphaextract,scale='min(${SEE_WIDTH},iw)':-1:flags=area`,
+          '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
+        ],
+        {
+          onStdout: (chunk) => {
+            if (!clear && chunk.some((a) => a < 255)) {
+              clear = true;
+              stop.abort();
+            }
+          },
+          signal: stop.signal,
+        },
+      ).catch(() => null);
+      return clear;
+    })();
+    seen.set(key, answer);
+  }
+  return answer;
+}
+
+/**
+ * Full-resolution still of one source frame (freeze frames), with the colours and the transparency
+ * the clip shows: the picture's YUV is turned into RGB with the app's matrix (appMatrix) from the
+ * file's own range, a transparent picture keeps its alpha (VP8/VP9 read with libvpx), and the PNG
+ * carries no colour tags, so it shows its pixels as they are. Stills made before ('.frame<ms>.png':
+ * ffmpeg's own matrix, tags, no VP9 alpha) are not used again; the projects that hold one keep it.
+ * The still is the first frame from `time` on; when none starts there (`time` falls inside the last
+ * frame of a GIF or a slow video, or just past the end), it is the last frame before `time`.
+ */
 export async function extractFrame(file: string, time: number): Promise<string> {
-  const out = await cachePath(file, `.frame${Math.round(time * 1000)}.png`);
+  localInput(file);
+  const out = await cachePath(file, `.frame${Math.round(time * 1000)}c.png`);
   if (exists(out)) return out;
-  const r = await run(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-ss', time.toFixed(6), '-i', file, '-frames:v', '1', out]);
-  if (r.code !== 0 || !exists(out)) throw new Error(tailLog(r.stderr) || 'Frame extraction failed');
-  return out;
+  // A file ffprobe cannot read gets ffmpeg's own conversion, as before.
+  const info = await probe(file).catch(() => null);
+  const convert = info
+    ? [
+        `scale=in_color_matrix=${appMatrix(info)}:out_range=pc:flags=accurate_rnd+full_chroma_int`,
+        `format=${info.hasAlpha ? 'rgba' : 'rgb24'}`,
+        'setparams=color_primaries=unknown:color_trc=unknown:colorspace=unknown:range=unknown',
+      ]
+    : [];
+  const tmp = `${out}.part.png`;
+  const head = ['-hide_banner', '-loglevel', 'error', '-y', ...alphaDecoder(info)];
+  let r = await run(ffmpegPath(), [...head, '-ss', time.toFixed(6), '-i', file, '-frames:v', '1', ...(convert.length ? ['-vf', convert.join(',')] : []), tmp]);
+  if (r.code === 0 && !exists(tmp)) {
+    // ffmpeg found no frame from `time` on (and says nothing): the frames of the last 2 s before it are
+    // read, and the last one is kept (-update writes each over the one before).
+    const back = Math.max(0, time - 2);
+    const upTo = `select='lte(t,${(time - back).toFixed(6)})'`;
+    r = await run(ffmpegPath(), [...head, '-ss', back.toFixed(6), '-i', file, '-vf', [upTo, ...convert].join(','), '-update', '1', tmp]);
+  }
+  return finishOutput(tmp, out, r, 'Frame extraction');
 }
 
 const REVERSE_CHUNK = 2;
+/** A last chunk shorter than this joins the one before it: a sliver at the end of a file may hold no frame at all. */
+const MIN_CHUNK = 0.25;
+
+/**
+ * The filter that holds a picture's last frame for `hold` more seconds (a smooth copy's missing tail):
+ * whole frames at the file's rate, never fewer than asked, so the copy is not shorter than the range.
+ */
+function holdLastFrame(hold: number, fps: number): string {
+  return fps > 0 ? `tpad=stop_mode=clone:stop=${Math.max(1, Math.ceil(hold * fps - 1e-6))}` : `tpad=stop_mode=clone:stop_duration=${hold.toFixed(6)}`;
+}
+
+/** Kinds of the streams in a file ('video', 'audio'); none when ffprobe cannot read it. */
+async function streamKinds(file: string): Promise<string[]> {
+  const r = await run(ffprobePath(), ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', file]);
+  return r.code === 0 ? r.stdout.toString().split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+}
 
 /**
  * Reversed copy of a source range. ffmpeg's reverse filter buffers every frame,
  * so the range is reversed in short chunks that are then joined back to front.
+ * The range ends at the end of the file (a clip may run past it, as a GIF placed
+ * before its length was known did); the copy then covers what the file has, and a
+ * range that starts at or past the end gets the file's last quarter second. A smooth
+ * slow-motion copy stands for more than it has (shared/smoothCopy.ts): a range that
+ * runs on past its last frame gets that frame held up to the range's end (at most
+ * k × the copy's range), as the clip that plays it shows it. The reversed copy is
+ * then as long as asked, and its first frame is the moment the clip's linked sound,
+ * reversed from its own file, starts with.
  */
 export async function reverseRange(
   file: string,
@@ -264,24 +437,59 @@ export async function reverseRange(
   withAudio: boolean,
   onProgress: (p: number) => void,
 ): Promise<string> {
-  const out = await cachePath(file, `.rev${Math.round(start * 1000)}_${Math.round(duration * 1000)}.mp4`);
+  localInput(file);
+  const info = await probe(file).catch(() => null);
+  let from = start;
+  let span = duration;
+  const length = info?.duration ?? 0;
+  // Seconds the file's last frame is held after its end (a smooth copy only).
+  let hold = 0;
+  if (length > 0 && from + span > length) {
+    const to = Math.min(from + span, usableLength(file, length));
+    if (to > length && from <= length - MIN_CHUNK) {
+      hold = to - length;
+      span = length - from;
+    } else {
+      from = Math.max(0, Math.min(from, length - MIN_CHUNK));
+      span = length - from;
+    }
+  }
+  // With sound ('a') or without ('n'): Reverse must not get the silent copy a boomerang made of the same
+  // range. Copies named before the letter (either kind) are never returned again. A held end counts in the
+  // length (a copy made before it was held is named by the file's end, and is not returned again).
+  const out = await cachePath(file, `.rev${Math.round(from * 1000)}_${Math.round((span + hold) * 1000)}${withAudio ? 'a' : 'n'}.mp4`);
   if (exists(out)) return out;
   const gpu = (await hwEncoders()).includes('nvenc');
   const video = gpu
     ? ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '18', '-b:v', '0']
     : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16'];
-  const count = Math.max(1, Math.ceil(duration / REVERSE_CHUNK - 1e-6));
+  let count = Math.max(1, Math.ceil(span / REVERSE_CHUNK - 1e-6));
+  if (count > 1 && span - (count - 1) * REVERSE_CHUNK < MIN_CHUNK) count--;
+  // What every chunk must hold: the picture, or the sound of a file without one. (A chunk with the
+  // picture past the end of a shorter sound is joined as before.)
+  const need = info && !info.hasVideo ? 'audio' : 'video';
   const parts: string[] = [];
+  const made: string[] = [];
   try {
     for (let i = 0; i < count; i++) {
-      const s = start + i * REVERSE_CHUNK;
-      const d = Math.min(REVERSE_CHUNK, start + duration - s);
+      const s = from + i * REVERSE_CHUNK;
+      const d = i === count - 1 ? from + span - s : REVERSE_CHUNK;
       const part = `${out}.part${i}.mp4`;
-      const args = ['-hide_banner', '-loglevel', 'error', '-y', '-ss', s.toFixed(6), '-t', d.toFixed(6), '-i', file, '-vf', 'reverse'];
-      args.push(...(withAudio ? ['-af', 'areverse', '-c:a', 'aac', '-b:a', '192k'] : ['-an']));
+      // The last chunk ends at the file's end: the held frame goes after it, so it plays first once reversed.
+      const pad = i === count - 1 && hold > 0;
+      const args = ['-hide_banner', '-loglevel', 'error', '-y', '-ss', s.toFixed(6), '-t', d.toFixed(6), '-i', file, '-vf', pad ? `${holdLastFrame(hold, info?.fps ?? 0)},reverse` : 'reverse'];
+      args.push(...(withAudio ? ['-af', pad ? `apad=pad_dur=${hold.toFixed(6)},areverse` : 'areverse', '-c:a', 'aac', '-b:a', '192k'] : ['-an']));
       args.push(...video, '-pix_fmt', 'yuv420p', part);
       const r = await run(ffmpegPath(), args);
+      made.push(part);
       if (r.code !== 0 || !exists(part)) throw new Error(tailLog(r.stderr) || 'Reverse failed');
+      // ffmpeg writes a chunk it found nothing in as a file without streams, which the join cannot take.
+      // A picture (or sound) may end before the file's length says: the copy then ends with the last
+      // chunk that has it, as the chunks after it have nothing either.
+      if (!(await streamKinds(part)).includes(need)) {
+        if (parts.length > 0) break;
+        throw new Error('Reverse failed');
+      }
       parts.push(part);
       onProgress((i + 1) / (count + 1));
     }
@@ -291,12 +499,16 @@ export async function reverseRange(
     const tmp = `${out}.part.mp4`;
     const r = await run(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', tmp]);
     await fs.promises.unlink(list).catch(() => undefined);
-    if (r.code !== 0 || !exists(tmp)) throw new Error(tailLog(r.stderr) || 'Reverse join failed');
-    await fs.promises.rename(tmp, out);
+    if (r.code !== 0 || !exists(tmp)) {
+      await fs.promises.unlink(tmp).catch(() => undefined);
+      throw new Error(tailLog(r.stderr) || 'Reverse join failed');
+    }
+    await renameRetrying(tmp, out);
     onProgress(1);
     return out;
   } finally {
-    for (const p of parts) await fs.promises.unlink(p).catch(() => undefined);
+    // Every chunk goes, the ones left out and a failed one too.
+    for (const p of made) await fs.promises.unlink(p).catch(() => undefined);
   }
 }
 
@@ -329,13 +541,54 @@ async function finishOutput(tmp: string, out: string, r: { code: number | null; 
     await fs.promises.unlink(tmp).catch(() => undefined);
     throw new Error(tailLog(r.stderr) || `${what} failed`);
   }
-  await fs.promises.rename(tmp, out);
+  await renameRetrying(tmp, out);
   return out;
 }
 
 /**
+ * Temporary output of the tools (`${out}.part….mp4/m4a/mkv/mov/webm/png`): reverse chunks and join,
+ * stabilise, slow motion, denoise, proxies (a transparent video's is a WebM) and freeze-frame stills.
+ */
+const PART_FILE = /\.part\d*\.(mp4|m4a|mkv|mov|webm|png)$/i;
+/**
+ * Only older ones go: a development copy may share the data folder, and closed reverse
+ * chunks wait for their join (a file being written cannot be deleted on Windows anyway).
+ */
+const PART_AGE_MS = 3600 * 1000;
+
+/**
+ * Deletes the temporary files a quit, crash or power cut left in the media cache: its own
+ * folder only (work/ is not entered), never a finished copy, and the folder is not created.
+ */
+export function sweepPartFiles(): void {
+  const dir = path.join(app.getPath('userData'), 'media-cache');
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!PART_FILE.test(name)) continue;
+    const file = path.join(dir, name);
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isFile() && now - st.mtimeMs > PART_AGE_MS) fs.unlinkSync(file);
+    } catch {
+      // In use or already gone: left alone.
+    }
+  }
+}
+
+/**
  * Stabilised copy of a source range: vid.stab analyses camera motion in a first
- * pass and smooths it out in a second one.
+ * pass and smooths it out in a second one. Aborting `signal` stops ffmpeg in
+ * either pass: the call then fails and leaves no file. A smooth slow-motion copy
+ * stands for more than it has (shared/smoothCopy.ts): a range that runs on past its
+ * last frame gets that frame held up to the range's end (at most k × the copy's
+ * range), as the clip that plays it shows it, so the stabilised copy is as long as
+ * asked. Its name then ends in 'h' (a copy made before was cut at the file's end).
  */
 export async function stabilize(
   file: string,
@@ -343,9 +596,16 @@ export async function stabilize(
   duration: number,
   opts: StabilizeOptions,
   onProgress: (p: number) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
+  localInput(file);
   const smoothing = Math.round(4 + Math.max(0, Math.min(100, opts.smoothing)) * 0.56);
-  const tag = `${Math.round(start * 1000)}_${Math.round(duration * 1000)}_${smoothing}${opts.zoom ? 'z' : ''}`;
+  // Only a smooth copy is looked into: any other file is read as before.
+  const info = smoothCopySpan(file) !== null ? await probe(file).catch(() => null) : null;
+  const length = info?.duration ?? 0;
+  const hold = length > 0 && start <= length - MIN_CHUNK ? Math.max(0, Math.min(start + duration, usableLength(file, length)) - length) : 0;
+  const pad = hold > 0 ? [holdLastFrame(hold, info?.fps ?? 0)] : [];
+  const tag = `${Math.round(start * 1000)}_${Math.round(duration * 1000)}_${smoothing}${opts.zoom ? 'z' : ''}${hold > 0 ? 'h' : ''}`;
   const out = await cachePath(file, `.stab${tag}.mp4`);
   if (exists(out)) return out;
   const dir = path.dirname(out);
@@ -355,13 +615,16 @@ export async function stabilize(
   const range = ['-ss', start.toFixed(6), '-t', duration.toFixed(6), '-i', file];
   const progress = ['-progress', 'pipe:1', '-nostats'];
   try {
+    // A stopped ffmpeg closes with code null (the analysis then throws, the second pass's finishOutput
+    // deletes its part file and throws); stopped between the passes, run rejects before it starts one.
     const detect = await run(
       ffmpegPath(),
-      ['-hide_banner', '-loglevel', 'error', '-y', ...range, '-map', '0:v:0', '-vf', `vidstabdetect=shakiness=6:accuracy=15:result=${trf}`, ...progress, '-f', 'null', '-'],
-      { cwd: dir, onStdout: progressReader(duration, onProgress, 0, 0.45) },
+      ['-hide_banner', '-loglevel', 'error', '-y', ...range, '-map', '0:v:0', '-vf', [...pad, `vidstabdetect=shakiness=6:accuracy=15:result=${trf}`].join(','), ...progress, '-f', 'null', '-'],
+      { cwd: dir, onStdout: progressReader(duration, onProgress, 0, 0.45), signal },
     );
     if (detect.code !== 0) throw new Error(tailLog(detect.stderr) || 'Motion analysis failed');
     const vf = [
+      ...pad,
       `vidstabtransform=input=${trf}:smoothing=${smoothing}:optzoom=${opts.zoom ? 1 : 0}:zoomspeed=0.2:interpol=bicubic:crop=black`,
       'unsharp=5:5:0.6:3:3:0.3',
       'format=yuv420p',
@@ -375,7 +638,7 @@ export async function stabilize(
         ...(await videoEncoderArgs(17)), '-c:a', 'aac', '-b:a', '192k',
         '-movflags', '+faststart', ...progress, tmp,
       ],
-      { cwd: dir, onStdout: progressReader(duration, onProgress, 0.45, 0.55) },
+      { cwd: dir, onStdout: progressReader(duration, onProgress, 0.45, 0.55), signal },
     );
     await finishOutput(tmp, out, r, 'Stabilization');
     onProgress(1);
@@ -385,30 +648,104 @@ export async function stabilize(
   }
 }
 
+/**
+ * Slow-motion copy of a source range with the in-between frames made up, so
+ * that slowing the clip down stays smooth instead of stuttering: `factor`
+ * times as many frames, lasting `factor` times as long at the source's frame
+ * rate. 'flow' estimates how the picture moves between frames (slow to work
+ * out), 'blend' cross-fades neighbouring frames (fast). The copy has no sound.
+ * Aborting `signal` stops ffmpeg: the call then fails and leaves no file.
+ */
+export async function slowMotion(
+  file: string,
+  start: number,
+  duration: number,
+  factor: number,
+  mode: 'flow' | 'blend',
+  onProgress: (p: number) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  localInput(file);
+  const k = Math.max(2, Math.min(8, Math.round(factor)));
+  const info = await probe(file);
+  const fps = info.fps > 0 ? Math.min(60, info.fps) : 30;
+  // The range's length and k are read back from this name (shared/smoothCopy.ts): keep the two in step.
+  const tag = `${Math.round(start * 1000)}_${Math.round(duration * 1000)}_${k}${mode}`;
+  const out = await cachePath(file, `.slow${tag}.mp4`);
+  if (exists(out)) return out;
+  const interpolate = mode === 'flow' ? `minterpolate=fps=${(fps * k).toFixed(4)}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1` : `minterpolate=fps=${(fps * k).toFixed(4)}:mi_mode=blend`;
+  // Motion estimation on a picture larger than Full HD would take minutes per second of video.
+  // The encoders take only even sizes: an odd width up to Full HD (853×480) becomes the next even one
+  // (854×480; the height follows with -2). Every other width keeps the expression it always had.
+  const width = info.width > 0 && info.width <= 1920 && info.width % 2 === 1 ? String(info.width + 1) : `'min(iw,1920)'`;
+  const vf = [`scale=${width}:-2:flags=bicubic`, interpolate, `setpts=${k}*PTS`, 'format=yuv420p'].join(',');
+  const tmp = `${out}.part.mp4`;
+  const r = await run(
+    ffmpegPath(),
+    [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-ss', start.toFixed(6), '-t', duration.toFixed(6), '-i', file,
+      '-map', '0:v:0', '-an', '-vf', vf, '-r', fps.toFixed(4),
+      ...(await videoEncoderArgs(16)), '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp,
+    ],
+    // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
+    { onStdout: progressReader(duration * k, onProgress), signal },
+  );
+  await finishOutput(tmp, out, r, 'Slow motion');
+  onProgress(1);
+  return out;
+}
+
 const MP4_VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'mpeg4']);
+/** Seconds afftdn hands its sound out late (the same at every sample rate). */
+const AFFTDN_DELAY = 0.025;
 
 /**
  * Copy of a file with background noise removed from its audio. The video stream
- * is copied untouched, so timing and quality are unchanged.
+ * is copied untouched, so timing and quality are unchanged. The cleaned sound
+ * stays where it was: it is read from the file's start as the export and the beat
+ * search read it (soundSeek), sound that starts later than the picture keeps that
+ * lead as silence, and afftdn's delay is taken off the front and added as
+ * silence at the end. A transparent VP8/VP9 video is copied into a
+ * WebM (Opus sound), the one container that keeps its alpha, and a QuickTime
+ * picture (ProRes, QuickTime Animation) into a QuickTime file. Copies made before
+ * ('.dn<nr>[v].<ext>': sound 25 ms late, a transparent VP9 made opaque) are not
+ * used again. Aborting `signal` stops ffmpeg: the call then fails and leaves no file.
  */
-export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p: number) => void): Promise<string> {
+export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p: number) => void, signal?: AbortSignal): Promise<string> {
+  localInput(file);
   const info = await probe(file);
   const strength = Math.max(0, Math.min(100, opts.strength));
   const nr = Math.round(6 + strength * 0.3);
   const filters = [`afftdn=nr=${nr}:nf=-50:tn=1`];
   if (opts.voice) filters.unshift('highpass=f=80', 'lowpass=f=14000');
+  // Sound that starts later in the file than its picture (soundLead) keeps its place: as the export lays
+  // such a clip out, aresample fills the time up to the first sample with silence (first_pts), and the
+  // copy's sound then starts with the file. Sound that starts with the file starts at its first sample,
+  // wherever the file puts it (an Opus WebM a few ms before its picture). The cut is then exactly
+  // afftdn's delay.
+  const late = (await soundLead(file)) > LATE_SOUND;
+  filters.unshift(late ? 'aresample=async=1:first_pts=0' : 'asetpts=PTS-STARTPTS');
+  filters.push(`atrim=start=${AFFTDN_DELAY}`, 'asetpts=PTS-STARTPTS', `apad=pad_dur=${AFFTDN_DELAY}`);
   const video = info.kind === 'video';
-  const ext = !video ? '.m4a' : MP4_VIDEO.has(info.videoCodec ?? '') ? '.mp4' : '.mkv';
-  const out = await cachePath(file, `.dn${nr}${opts.voice ? 'v' : ''}${ext}`);
+  const alphaWebm = video && info.hasAlpha && (info.videoCodec === 'vp9' || info.videoCodec === 'vp8');
+  // A QuickTime picture (ProRes, QuickTime Animation) stays in a QuickTime file: Matroska cannot hold
+  // QuickTime Animation (its copy would not decode).
+  const quickTime = /(^|,)mov(,|$)/.test(info.container);
+  const ext = !video ? '.m4a' : alphaWebm ? '.webm' : MP4_VIDEO.has(info.videoCodec ?? '') ? '.mp4' : quickTime ? '.mov' : '.mkv';
+  const out = await cachePath(file, `.dn${nr}${opts.voice ? 'v' : ''}s${ext}`);
   if (exists(out)) return out;
   const tmp = `${out}.part${ext}`;
-  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file];
-  if (video) args.push('-map', '0:v:0', '-map', '0:a:0', '-c:v', 'copy');
-  else args.push('-map', '0:a:0', '-vn');
-  args.push('-af', filters.join(','), '-c:a', 'aac', '-b:a', '192k');
-  if (ext !== '.mkv') args.push('-movflags', '+faststart');
+  // The sound comes from an input of its own, opened as the export opens a clip's sound: next to a copied
+  // picture ffmpeg would keep the AAC priming of a Matroska file at its start (21 ms late).
+  const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+  if (video) args.push('-i', file, ...soundSeek(file, 0), '-i', file, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy');
+  else args.push(...soundSeek(file, 0), '-i', file, '-map', '0:a:0', '-vn');
+  args.push('-af', filters.join(','), ...(ext === '.webm' ? ['-c:a', 'libopus'] : ['-c:a', 'aac']), '-b:a', '192k');
+  if (ext !== '.mkv' && ext !== '.webm') args.push('-movflags', '+faststart');
   args.push('-progress', 'pipe:1', '-nostats', tmp);
-  const r = await run(ffmpegPath(), args, { onStdout: progressReader(info.duration, onProgress) });
+  // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
+  const r = await run(ffmpegPath(), args, { onStdout: progressReader(info.duration, onProgress), signal });
   await finishOutput(tmp, out, r, 'Noise reduction');
   onProgress(1);
   return out;
@@ -419,6 +756,7 @@ export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p
  * on a small copy, which is plenty for cut detection and several times faster.
  */
 export async function detectScenes(file: string, start: number, duration: number, threshold: number): Promise<number[]> {
+  localInput(file);
   const t = Math.min(0.9, Math.max(0.05, threshold));
   const r = await run(ffmpegPath(), [
     '-hide_banner', '-nostats',
@@ -435,6 +773,7 @@ export async function detectScenes(file: string, start: number, duration: number
 
 /** EBU R128 integrated loudness (LUFS) and true peak (dBTP) of a source range. */
 export async function measureLoudness(file: string, start: number, duration: number): Promise<Loudness> {
+  localInput(file);
   const r = await run(ffmpegPath(), [
     '-hide_banner', '-nostats',
     '-ss', Math.max(0, start).toFixed(6), '-t', Math.max(0.05, duration).toFixed(6), '-i', file,
@@ -451,45 +790,90 @@ export async function measureLoudness(file: string, start: number, duration: num
   }
 }
 
-/** Transcodes media Chromium cannot play into an H.264/AAC (or AAC-only) proxy. */
+/** Proxies being made, by their file: a second request for one joins the job making it (and hears its progress). */
+const proxyJobs = new Map<string, { done: Promise<string>; listeners: Set<(p: number) => void> }>();
+
+/** `make` runs once for the proxy `out` at a time: two writers of one part file would leave a broken proxy. */
+function proxyJob(out: string, onProgress: (p: number) => void, make: (report: (p: number) => void) => Promise<string>): Promise<string> {
+  const running = proxyJobs.get(out);
+  if (running) {
+    running.listeners.add(onProgress);
+    return running.done;
+  }
+  const listeners = new Set([onProgress]);
+  const done = make((p) => {
+    for (const f of listeners) f(p);
+  }).finally(() => proxyJobs.delete(out));
+  proxyJobs.set(out, { done, listeners });
+  return done;
+}
+
+/**
+ * Transcodes media Chromium cannot play into an H.264/AAC (or AAC-only) proxy. A video
+ * with alpha (ProRes 4444, QuickTime Animation, GIF, a VP8/VP9 WebM with alpha, read
+ * with libvpx as the export reads it) gets a VP9 WebM with its alpha ('.proxy.webm',
+ * Opus sound), so the preview shows it transparent as the export does.
+ */
 export async function proxy(
   file: string,
   kind: MediaKind,
   duration: number,
   onProgress: (p: number) => void,
 ): Promise<string> {
+  localInput(file);
   if (kind === 'image') {
     const png = await cachePath(file, '.proxy.png');
     if (exists(png)) return png;
-    const r = await run(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-frames:v', '1', png]);
-    if (r.code !== 0 || !exists(png)) throw new Error(tailLog(r.stderr) || 'Image conversion failed');
-    onProgress(1);
-    return png;
+    return proxyJob(png, onProgress, async (report) => {
+      const r = await run(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-frames:v', '1', png]);
+      if (r.code !== 0 || !exists(png)) throw new Error(tailLog(r.stderr) || 'Image conversion failed');
+      report(1);
+      return png;
+    });
   }
   const audioOnly = kind === 'audio';
-  const out = await cachePath(file, audioOnly ? '.proxy.m4a' : '.proxy.mp4');
+  // A file ffprobe cannot read gets the H.264 proxy, as before.
+  const info = audioOnly ? null : await probe(file).catch(() => null);
+  const alpha = !!info?.hasAlpha;
+  const ext = audioOnly ? '.m4a' : alpha ? '.webm' : '.mp4';
+  const out = await cachePath(file, `.proxy${ext}`);
   if (exists(out)) return out;
-  const tmp = `${out}.part${audioOnly ? '.m4a' : '.mp4'}`;
-  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', file];
-  if (audioOnly) {
-    args.push('-vn', '-c:a', 'aac', '-b:a', '192k', '-ac', '2');
-  } else {
-    // The GPU encoder makes proxies several times faster when present.
-    const gpu = (await hwEncoders()).includes('nvenc');
-    const video = gpu
-      ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
-      : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22'];
-    args.push(
-      '-map', '0:v:0', '-map', '0:a:0?',
-      ...video, '-pix_fmt', 'yuv420p', '-g', '30',
-      '-vf', "scale=-2:'min(1080,ih)'",
-      '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
-    );
-  }
-  args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp);
+  return proxyJob(out, onProgress, async (report) => {
+    const tmp = `${out}.part${ext}`;
+    // ffmpeg's own VP8/VP9 decoders drop the alpha plane: such a picture is read with libvpx (alphaDecoder
+    // gives nothing for any other file, so its arguments stay as they were).
+    const args = ['-hide_banner', '-loglevel', 'error', '-y', ...alphaDecoder(info), '-i', file];
+    if (audioOnly) {
+      args.push('-vn', '-c:a', 'aac', '-b:a', '192k', '-ac', '2');
+    } else if (alpha) {
+      // libvpx keeps the alpha plane only without alternate reference frames; the realtime deadline
+      // makes it about as fast as the CPU's H.264 (there is no GPU encoder for VP9 here).
+      args.push(
+        '-map', '0:v:0', '-map', '0:a:0?',
+        '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', '-b:v', '0', '-crf', '32',
+        '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1', '-g', '30',
+        '-vf', "scale=-2:'min(1080,ih)'",
+        '-c:a', 'libopus', '-b:a', '160k', '-ac', '2',
+      );
+    } else {
+      // The GPU encoder makes proxies several times faster when present.
+      const gpu = (await hwEncoders()).includes('nvenc');
+      const video = gpu
+        ? ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
+        : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22'];
+      args.push(
+        '-map', '0:v:0', '-map', '0:a:0?',
+        ...video, '-pix_fmt', 'yuv420p', '-g', '30',
+        '-vf', "scale=-2:'min(1080,ih)'",
+        '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
+      );
+    }
+    if (!alpha) args.push('-movflags', '+faststart');
+    args.push('-progress', 'pipe:1', '-nostats', tmp);
 
-  const r = await run(ffmpegPath(), args, { onStdout: progressReader(duration, onProgress) });
-  await finishOutput(tmp, out, r, 'Proxy transcode');
-  onProgress(1);
-  return out;
+    const r = await run(ffmpegPath(), args, { onStdout: progressReader(duration, report) });
+    await finishOutput(tmp, out, r, 'Proxy transcode');
+    report(1);
+    return out;
+  });
 }

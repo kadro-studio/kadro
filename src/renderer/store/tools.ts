@@ -2,17 +2,21 @@
 // subtitle import.
 import { api } from '../api';
 import { placeSubtitles } from '../ai/tasks';
-import { analyzeBeats } from '../core/beats';
 import { clipEnd, findClip, mediaMap, uid } from '../core/project';
 import { clipHasAudio } from '../core/scene';
 import { rippleDelete } from '../core/edit';
 import { partnersOf, splitLinked } from '../core/links';
+import { clipBeats } from '../core/rhythm';
+import { localAtSource, sourceTimeAt } from '../core/speed';
 import { snapToFrame } from '../core/time';
 import type { Keyframe } from '../core/types';
 import { getWaveform } from '../engine/waveforms';
 import { t } from '../i18n';
 import { edit, select, toast, useEditor } from './editor';
+import { analyzeSound, gridForClip, soundReadError } from './beats';
 import { errText } from './media';
+import { toolFailText } from './readFail';
+import { clipLabel } from '../core/clipNames';
 
 const st = () => useEditor.getState();
 
@@ -29,11 +33,12 @@ export async function splitAtScenes(clipId: string, sensitivity: number): Promis
   try {
     cuts = await api.detectScenes(m.path, clip.in, clip.duration * clip.speed, threshold);
   } catch (e) {
-    toast(errText(e), 'error');
+    // The clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3, round 2e).
+    toast(toolFailText(e, clipLabel(p, clip)), 'error');
     return 0;
   }
   const fps = p.settings.fps;
-  const times = cuts.map((s) => snapToFrame(clip.start + s / clip.speed, fps)).filter((x) => x > clip.start && x < clipEnd(clip));
+  const times = cuts.map((s) => snapToFrame(clip.start + localAtSource(clip, s), fps)).filter((x) => x > clip.start && x < clipEnd(clip));
   if (times.length === 0) return 0;
   const ids: string[] = [clipId];
   const linked = useEditor.getState().linking;
@@ -93,13 +98,16 @@ export async function removePauses(clipId: string, o: PauseOptions): Promise<num
   const { clip } = f;
   const fps = p.settings.fps;
   const frame = 1 / fps;
-  const pcm = await api.readPcm(m.path, clip.in, clip.duration * clip.speed);
+  // A sound that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+  const pcm = await api.readPcm(m.path, clip.in, clip.duration * clip.speed).catch((e: unknown) => {
+    throw new Error(toolFailText(e, clipLabel(p, clip)));
+  });
   const srcLen = pcm.length / 16000;
   const cuts = findPauses(pcm, 16000, o)
     .map(([s0, s1]): [number, number] => {
       // Silence at the very start or end is removed entirely.
-      const a = s0 <= 0.01 ? clip.start : clip.start + s0 / clip.speed + o.keep;
-      const b = s1 >= srcLen - 0.02 ? clipEnd(clip) : clip.start + s1 / clip.speed - o.keep;
+      const a = s0 <= 0.01 ? clip.start : clip.start + localAtSource(clip, s0) + o.keep;
+      const b = s1 >= srcLen - 0.02 ? clipEnd(clip) : clip.start + localAtSource(clip, s1) - o.keep;
       return [snapToFrame(a, fps), snapToFrame(b, fps)];
     })
     .filter(([a, b]) => b - a >= Math.max(0.1, frame * 2));
@@ -133,12 +141,26 @@ export async function markBeats(clipId: string, mode: 'beats' | 'onsets'): Promi
   const m = f?.clip.mediaId ? media.get(f.clip.mediaId) : undefined;
   if (!f || !m || !clipHasAudio(f.clip, media)) return { bpm: 0, count: 0 };
   const { clip } = f;
-  const pcm = await api.readPcm(m.path, clip.in, clip.duration * clip.speed);
-  const analysis = analyzeBeats(pcm, 16000);
-  const list = mode === 'beats' ? analysis.beats : analysis.onsets;
   const fps = p.settings.fps;
-  const times = list.map((s) => snapToFrame(clip.start + s / clip.speed, fps)).filter((x) => x >= clip.start && x < clipEnd(clip));
-  if (times.length === 0) return { bpm: analysis.bpm, count: 0 };
+  let bpm = 0;
+  let times: number[];
+  if (mode === 'beats') {
+    // The music's own beat grid, found once for the file and kept with the project; a clip that
+    // plays past the stretch of a long file the grid is found in gets the grid up to there and
+    // the beats of the rest, found now (gridForClip).
+    const grid = await gridForClip(clip, m);
+    bpm = grid?.bpm ?? 0;
+    times = grid ? clipBeats(clip, grid).map((b) => snapToFrame(b.time, fps)) : [];
+  } else {
+    // A read that fails rejects with the file's name and a short reason, as the beat mode does.
+    const analysis = await analyzeSound(() => api.readPcm(m.path, clip.in, clip.duration * clip.speed)).catch((e: unknown) => {
+      throw soundReadError(m, e);
+    });
+    bpm = analysis.bpm;
+    times = analysis.onsets.map((s) => snapToFrame(clip.start + localAtSource(clip, s), fps));
+  }
+  times = times.filter((x) => x >= clip.start && x < clipEnd(clip));
+  if (times.length === 0) return { bpm, count: 0 };
   edit((d) => {
     const existing = new Set(d.markers.map((mk) => Math.round(mk.time * fps)));
     times.forEach((time, i) => {
@@ -148,7 +170,7 @@ export async function markBeats(clipId: string, mode: 'beats' | 'onsets'): Promi
     });
     d.markers.sort((a, b) => a.time - b.time);
   });
-  return { bpm: analysis.bpm, count: times.length };
+  return { bpm, count: times.length };
 }
 
 const STEP = 0.02;
@@ -176,7 +198,7 @@ export function duckUnderVoice(musicId: string, amountDb: number, sensitivity: n
       const a = Math.max(c.start, music.start);
       const b = Math.min(clipEnd(c), clipEnd(music));
       for (let time = a; time < b; time += STEP) {
-        const src = c.in + (time - c.start) * c.speed;
+        const src = sourceTimeAt(c, time - c.start);
         const level = (peaks[Math.floor(src * 100)] ?? 0) / 255;
         if (level > threshold) active[Math.floor((time - music.start) / STEP)] = 1;
       }

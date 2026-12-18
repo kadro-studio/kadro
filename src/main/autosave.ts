@@ -5,6 +5,7 @@ import { app } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AutosaveData, AutosaveMeta } from '../shared/api';
+import { renameRetrying } from './fsretry';
 
 function dir(): string {
   const d = path.join(app.getPath('userData'), 'autosave');
@@ -18,7 +19,7 @@ const metaFile = () => path.join(dir(), 'current.json');
 async function writeAtomic(file: string, text: string): Promise<void> {
   const tmp = `${file}.tmp`;
   await fs.promises.writeFile(tmp, text, 'utf8');
-  await fs.promises.rename(tmp, file);
+  await renameRetrying(tmp, file);
 }
 
 export async function autosaveWrite(json: string, meta: AutosaveMeta): Promise<void> {

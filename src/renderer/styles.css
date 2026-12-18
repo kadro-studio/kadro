@@ -49,6 +49,12 @@
   --danger: #ff5a5f;
   --success: #2fd08a;
   --warning: #ffb547;
+  /* Text in the tinted result boxes (.success-box, .error-box), the export error title, and
+     figures in the accent colour (Storage sizes); the light surface has darker ones. */
+  --success-ink: #b9f0d9;
+  --danger-ink: #ffc2c2;
+  --danger-text: var(--danger);
+  --accent-ink: var(--accent-hi);
   --playhead: var(--accent);
   --clip-video: #3a63d8;
   --clip-audio: #12a07a;
@@ -183,6 +189,14 @@
   --text: #17171c;
   --text-dim: #4f4f5a;
   --text-mute: #858592;
+  /* Same hue as the dark surfaces' amber, dark enough to read as text on white (6:1). */
+  --warning: #8f5600;
+  /* Dark enough to read on the pale result boxes and the light panels (4.5:1 or more; the accent
+     mix also with a white custom accent). */
+  --success-ink: #0b6b45;
+  --danger-ink: #a3181f;
+  --danger-text: #c0262d;
+  --accent-ink: color-mix(in srgb, var(--accent) 35%, var(--text));
   color-scheme: light;
 }
 :root[data-surface='light'] .preview-empty {
@@ -639,10 +653,18 @@ button {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 6px;
+  padding: 8px 5px;
   border-right: 1px solid var(--hairline);
   background: var(--rail-bg);
   overflow-y: auto;
+}
+/* A window too short for every tab scrolls the rail: a thin scrollbar leaves the labels room
+   (62 px with it; «Мастерская», the longest, needs 60). */
+.rail::-webkit-scrollbar {
+  width: 5px;
+}
+.rail::-webkit-scrollbar-thumb {
+  border-width: 1px;
 }
 .rail-btn {
   position: relative;
@@ -650,7 +672,7 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 3px;
-  padding: 8px 1px 7px;
+  padding: 8px 0 7px;
   border: none;
   border-radius: calc(10px * var(--r));
   background: none;
@@ -683,7 +705,8 @@ button {
 .rail-btn.active::before {
   content: '';
   position: absolute;
-  left: -6px;
+  /* At the rail's left edge (its padding). */
+  left: -5px;
   top: 12px;
   bottom: 12px;
   width: 3px;
@@ -832,7 +855,8 @@ button {
 }
 .media-optimizing > div {
   height: 100%;
-  background: var(--warning);
+  /* Bright amber in every theme: the bar lies on the dark track over the thumbnail, not on the surface. */
+  background: #ffb547;
   transition: width 0.3s;
 }
 .progress {
@@ -909,6 +933,11 @@ button {
   overflow: hidden;
   position: relative;
   background: #0b0c0e;
+}
+/* The preview stays dark in the light theme: its placeholder icon (a workshop item, an effect or
+   a look without a picture yet) keeps a light colour instead of the theme's dark text. */
+:root[data-surface='light'] .preset-visual:not(.shape-visual) > svg {
+  color: #f0f0f3;
 }
 .fx-thumb {
   width: 100%;
@@ -1215,6 +1244,69 @@ button {
   display: flex;
   gap: 2px;
   align-items: center;
+}
+/* A narrow preview panel (display scale 150 %, a larger interface scale, wide side panels). Below 760 px
+   the bar keeps the timecode on one line and the playback buttons centred, and hides the duration and
+   the level meter. Below 680 px it also puts the proxies, scopes, snapshot and fullscreen buttons into
+   «…» (Preview.tsx); the quality select stays. Below 480 px the playback buttons get a row of their own
+   under the others. At 760 px and more nothing changes: there the bar fits as it always did (790 px at
+   display scale 125 %), so even the duration's wrapping while the timecode is being edited stays as it
+   was. The whole bar needs about 752 px, and without the duration and the level meter at most 666 px
+   (Russian); both limits leave room for text that comes out a little wider at another display scale. */
+.preview {
+  container: preview / inline-size;
+}
+.transport-more {
+  display: none;
+}
+/* The three dots of the «…» icon, as heavy as the strokes of the other icons. */
+.transport-more svg {
+  stroke-width: 3;
+}
+.transport-menu {
+  position: fixed;
+}
+.transport-menu .menu-item:focus-visible {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 26%, transparent), color-mix(in srgb, var(--accent) 12%, transparent));
+}
+@container preview (width < 760px) {
+  .transport {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+  .transport .timecode {
+    white-space: nowrap;
+  }
+  .transport-duration,
+  .transport-left .vu {
+    display: none;
+  }
+}
+@container preview (width < 680px) {
+  .transport .transport-extra {
+    display: none;
+  }
+  .transport .transport-more {
+    display: inline-grid;
+  }
+}
+@container preview (width < 480px) {
+  .transport {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      'left right'
+      'center center';
+    row-gap: 4px;
+  }
+  .transport-left {
+    grid-area: left;
+  }
+  .transport-right {
+    grid-area: right;
+  }
+  .transport-center {
+    grid-area: center;
+    justify-self: center;
+  }
 }
 .play-btn {
   width: 38px;
@@ -2210,13 +2302,16 @@ input[type='range']:active::-webkit-slider-thumb {
   border: 1px solid rgba(240, 82, 82, 0.4);
   border-radius: calc(6px * var(--r));
   padding: 8px 10px;
-  color: #ffc2c2;
+  color: var(--danger-ink);
   font-family: Consolas, monospace;
   font-size: 12px;
   white-space: pre-wrap;
   max-height: 160px;
   overflow: auto;
   user-select: text;
+}
+.error-title {
+  color: var(--danger-text);
 }
 .success-box {
   background: rgba(49, 196, 141, 0.1);
@@ -2226,7 +2321,31 @@ input[type='range']:active::-webkit-slider-thumb {
   display: flex;
   align-items: center;
   gap: 10px;
-  color: #b9f0d9;
+  color: var(--success-ink);
+}
+/* The icon keeps its size; the text column may shrink and wrap, so the button stays in the box. */
+.success-box > svg {
+  flex: none;
+}
+.success-box > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* The figures under «Експорт завершено» (time, frames per second, encoder): the box's own text colour with
+   a quarter of the hint grey, so quieter than the title, yet 4.5:1 or more on the green tint in every theme
+   (8.5:1 or more on the dark surfaces, 5.0:1 on light; the plain hint grey was 2.8-3.4:1). */
+.success-box .panel-hint {
+  color: color-mix(in srgb, var(--success-ink) 75%, var(--text-mute));
+}
+/* A warning under the export result: the music whose sound could not be read. */
+.export-warn {
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 /* keyboard shortcuts editor */
 .keymap {
@@ -2266,6 +2385,10 @@ input[type='range']:active::-webkit-slider-thumb {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* The mouse rows explain a gesture: their text wraps instead of being cut. */
+.keymap-row.mouse .keymap-label {
+  white-space: normal;
 }
 .keymap-keys {
   display: flex;
@@ -2340,6 +2463,13 @@ kbd {
   z-index: 1100;
   pointer-events: none;
 }
+/* While a dialog is open its buttons sit at the bottom right (a tall dialog reaches the window's
+   bottom at scale 1.5): the toasts show at the top right instead, under the window's caption
+   buttons (Windows draws them over the page). */
+body:has(.modal-backdrop) .toasts {
+  top: calc(env(titlebar-area-y, 0px) + env(titlebar-area-height, 0px) + 12px);
+  bottom: auto;
+}
 .toast {
   background: var(--menu-bg);
   backdrop-filter: blur(12px);
@@ -2347,9 +2477,18 @@ kbd {
   border-left: 3px solid var(--accent);
   border-radius: calc(10px * var(--r));
   padding: 10px 14px;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 32px));
+  /* A long file path breaks anywhere instead of running out of the toast. */
+  overflow-wrap: anywhere;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   animation: toast-in 0.18s ease-out;
+}
+/* ...and they stay in the window's margin beside the dialog, so they do not cover its header or
+   tabs either. The widest dialog is 760 px: a toast may take what is left beside it, less 16 px
+   to the window's edge and a 12 px gap (50vw - 380px - 28px). On a narrow window (below about
+   1250 px, e.g. a larger interface scale) it keeps a readable 220 px. */
+body:has(.modal-backdrop) .toast {
+  max-width: clamp(220px, calc(50vw - 408px), 420px);
 }
 .toast.error {
   border-left-color: var(--danger);
@@ -3073,9 +3212,11 @@ kbd {
 }
 .storage-title span {
   margin-left: 6px;
-  color: var(--accent-hi);
+  color: var(--accent-ink);
   font-weight: 650;
   font-feature-settings: 'tnum' 1;
+  /* «3,2 МБ» stays on one line. */
+  white-space: nowrap;
 }
 
 /* Shadertoy import */
@@ -3287,6 +3428,70 @@ kbd {
 .ws-actions .btn.active {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+/* Comments under a work */
+.ws-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.ws-comments-title {
+  margin: 0;
+  font-size: 13px;
+}
+.ws-comment-input {
+  resize: vertical;
+  min-height: 56px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.ws-comment-send {
+  align-self: flex-end;
+}
+.ws-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: calc(8px * var(--r));
+  background: var(--panel-2);
+}
+.ws-comment.hidden {
+  opacity: 0.6;
+}
+.ws-comment-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+}
+.ws-comment-tag {
+  padding: 0 5px;
+  border-radius: calc(4px * var(--r));
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  font-size: 10.5px;
+}
+.ws-comment-date {
+  margin-left: auto;
+  color: var(--text-mute);
+  font-size: 11px;
+}
+.ws-comment-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  line-height: 1.45;
+  user-select: text;
+}
+.ws-comment-actions {
+  display: flex;
+  gap: 10px;
+  font-size: 11.5px;
 }
 .ws-pending-box {
   padding: 8px 10px;
@@ -3779,7 +3984,7 @@ kbd {
   color: var(--text);
 }
 .dyn-warn {
-  color: var(--warn, #ffb300);
+  color: var(--warning);
 }
 .dyn-grid {
   display: grid;
@@ -3801,6 +4006,20 @@ kbd {
 }
 .dyn-glyph * {
   vector-effect: non-scaling-stroke;
+}
+.dyn-thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: calc(5px * var(--r));
+  background: var(--thumb-bg);
+}
+.dyn-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-dim);
 }
 .dyn-glyph .base {
   stroke: var(--text-mute);
@@ -3847,6 +4066,144 @@ kbd {
   color: #fff;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
 }
+/* Where a clip's speed line (.clip-curve, .clip-speed) is drawn: the clip body, and under the 9px band of
+   beat ticks when there is one, so the yellow line never runs through the yellow ticks of the bars. */
+.clip-speed-area {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+.clip-speed-area.below-beats {
+  top: 9px;
+}
+.clip-curve {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+.clip-curve polyline {
+  fill: none;
+  stroke: #ffd84d;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.7));
+}
+/* Speed curve editor in the inspector */
+.speed-curve {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.speed-curve-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.speed-curve-head .field-label {
+  margin: 0;
+}
+.speed-curve-info {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+/* The graph and its scale: the scale is placed against this box, whatever height the header wraps to.
+   Its labels have a gutter of their own left of the graph, so the curve and its points never run under them. */
+.speed-curve-plot {
+  position: relative;
+  padding-left: 32px;
+}
+.speed-curve-graph {
+  --curve: #ffd84d;
+  display: block;
+  width: 100%;
+  height: 124px;
+  border-radius: calc(7px * var(--r));
+  background: var(--field);
+  border: 1px solid var(--border-strong);
+  cursor: crosshair;
+  touch-action: none;
+}
+/* On the light surface the graph is white: dark gold keeps the curve visible (5.3:1). */
+:root[data-surface='light'] .speed-curve-graph {
+  --curve: #8a6500;
+}
+.speed-curve-graph .grid {
+  stroke: rgba(var(--fg-rgb), 0.07);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.speed-curve-graph .one {
+  stroke: rgba(var(--fg-rgb), 0.28);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+  vector-effect: non-scaling-stroke;
+}
+.speed-curve-graph .beat {
+  stroke: color-mix(in srgb, var(--accent) 55%, transparent);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.speed-curve-graph .head {
+  stroke: var(--playhead);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+.speed-curve-graph .fill {
+  fill: color-mix(in srgb, var(--curve) 12%, transparent);
+}
+.speed-curve-graph .curve {
+  fill: none;
+  stroke: var(--curve);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.speed-curve-graph .pt {
+  fill: var(--field);
+  stroke: var(--curve);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  cursor: grab;
+}
+.speed-curve-graph .pt:hover,
+.speed-curve-graph .pt.picked {
+  fill: var(--curve);
+}
+/* The gutter left of the graph, as tall as the svg's content box inside its 1px border: the viewBox maps
+   onto that box, so each label meets its line. The labels end 4px before the graph. */
+.speed-curve-scale {
+  position: absolute;
+  left: 0;
+  width: 28px;
+  top: 1px;
+  bottom: 1px;
+  pointer-events: none;
+}
+.speed-curve-scale span {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  font-size: 9.5px;
+  color: var(--text-mute);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+/* «Форма…» under the graph never gets narrower than its own text: where the row has no room for that, it wraps
+   (the narrowest inspector) instead of squeezing the select down to its arrow. Sized by the text it shows, not by
+   its longest option; where it already had that room it shares the row as before. */
+.speed-curve .row.wrap > .select.compact {
+  field-sizing: content;
+  min-width: max-content;
+}
 .clip-speed {
   position: absolute;
   left: 0;
@@ -3889,4 +4246,91 @@ kbd {
   align-self: flex-start;
   font-size: 12px;
   color: var(--text-mute);
+}
+
+/* The beat: ticks on music clips, and the controls of effects that hit on it */
+.clip-beats {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 9px;
+  background: rgba(0, 0, 0, 0.32);
+}
+/* Ticks keep 2 px at any zoom; crispEdges puts them on whole device pixels (3 px at 150 %). */
+.clip-beats path {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.85);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  shape-rendering: crispEdges;
+}
+.clip-beats path.strong {
+  stroke: #ffd84d;
+}
+.beat-info {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.beat-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 7px 8px;
+  border-radius: calc(7px * var(--r));
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.beat-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.beat-row .field-label {
+  flex: 0 0 auto;
+  min-width: 54px;
+  margin: 0;
+}
+.beat-row .seg {
+  flex: 1;
+}
+.beat-steps {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 3px;
+  flex: 1;
+}
+.beat-step {
+  height: 18px;
+  padding: 0;
+  border-radius: calc(4px * var(--r));
+  border: 1px solid var(--border-strong);
+  background: var(--field);
+  cursor: pointer;
+}
+.beat-step.bar {
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+}
+.beat-step.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.beat-step:hover {
+  filter: brightness(1.2);
+}
+.beat-warn {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--warning);
+  /* A read error is ffmpeg's last lines, with long paths. */
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+/* "Listening to the music…" while the user's own search for the beat runs. */
+.beat-status {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-dim);
 }

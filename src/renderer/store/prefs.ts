@@ -54,6 +54,10 @@ export interface Prefs {
   openLastProject: boolean;
   /** Seconds for a newly added transition. */
   transitionDuration: number;
+  /** Clips, the playhead and markers also snap to the beats of the music. */
+  snapBeats: boolean;
+  /** Editing a speed curve keeps the clip's length (the part of the source shown changes instead). */
+  speedKeepLength: boolean;
   /** Version that last ran, to say once what is new after an update. */
   seenVersion: string;
   /** User keyboard shortcuts: command id -> combos (see keymap.ts). */
@@ -90,6 +94,8 @@ const DEFAULTS: Prefs = {
   clipWaves: true,
   openLastProject: false,
   transitionDuration: 0.6,
+  snapBeats: true,
+  speedKeepLength: false,
   seenVersion: '',
   keymap: {},
   myThemes: [],

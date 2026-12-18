@@ -3,8 +3,10 @@
 import { current, isDraft } from 'immer';
 import { clipEnd, findClip, isTimeBased, maxClipDuration, sortClips, uid } from './project';
 import { shiftKeyframes } from './keyframes';
+import { dropHead, hasCurve, headRoom, retimeCurve, smoothOf } from './speed';
 import { EPS } from './time';
 import type { Clip, MediaAsset, Project, Track } from './types';
+import { usableLength } from '../../shared/smoothCopy';
 
 export function cloneClip(c: Clip): Clip {
   // Immer drafts are proxies and cannot be structured-cloned directly.
@@ -20,14 +22,17 @@ export function insertClip(track: Track, clip: Clip): void {
 /** Moves the clip's start edge to `newStart`, keeping its end fixed. */
 export function trimStartTo(clip: Clip, newStart: number): void {
   const shift = newStart - clip.start;
+  // A speed curve is cut along with the clip (before the length changes).
+  dropHead(clip, shift);
   clip.start = newStart;
   clip.duration -= shift;
-  clip.in = Math.max(0, clip.in + shift * clip.speed);
   shiftKeyframes(clip, -shift);
 }
 
 export function trimEndTo(clip: Clip, newEnd: number): void {
-  clip.duration = newEnd - clip.start;
+  const duration = newEnd - clip.start;
+  if (hasCurve(clip) && clip.duration > 0) retimeCurve(clip, 0, duration / clip.duration);
+  clip.duration = duration;
 }
 
 /**
@@ -128,20 +133,48 @@ export function shiftClipsAfter(track: Track, from: number, dt: number, except: 
   sortClips(track);
 }
 
+/**
+ * How much of its file a clip may play, in the file's seconds: the file's duration, except for a smoothed
+ * clip (smooth slow motion: its copy has k frames for each frame of a range of its source), which may
+ * play k × the range its copy's name records (shared/smoothCopy.ts usableLength). The copy is shorter
+ * than that: a clip that played the range to its end was then cut by the copy at the next speed change
+ * while its linked sound was not, and the pair came apart (AC2-speed#1). The missing tail holds the
+ * copy's last frame, as the end of any file does in the preview and the export: the source's last frame
+ * (with the blend into it) is the one the copy cannot show, and past the picture of its source the clip
+ * held that picture's last frame before as well. A plain clip of the copy (one dragged from the media
+ * bin) plays it as the file it is. Used for the limits of edits (speed, speed curve, trims, the timeline
+ * drag tools); playback and export read the file as before.
+ */
+export function usableDuration(m: Pick<MediaAsset, 'path' | 'duration'>, clip: Pick<Clip, 'smoothFactor'>): number {
+  return smoothOf(clip) > 1 ? usableLength(m.path, m.duration) : m.duration;
+}
+
+/** `media` with the length usableDuration gives `clip`, for the limits that read media.duration. */
+export function usableMedia(media: MediaAsset | undefined, clip: Pick<Clip, 'smoothFactor'>): MediaAsset | undefined {
+  return media && media.duration > 0 ? { ...media, duration: usableDuration(media, clip) } : media;
+}
+
 /** Changes playback speed, keeping the same source range and rippling the track. */
 export function setClipSpeed(p: Project, clipId: string, speed: number, media: MediaAsset | undefined): void {
   const found = findClip(p, clipId);
   if (!found) return;
   const { clip, track } = found;
   const oldEnd = clipEnd(clip);
+  const oldLen = oldEnd - clip.start;
   const sourceLen = clip.duration * clip.speed;
   clip.speed = speed;
   let duration = sourceLen / speed;
-  const max = maxClipDuration(clip, media);
+  // Length × mean speed is the source a clip plays, with or without a curve (the curve
+  // stretches with the clip), so the file bounds the new length directly. Not
+  // maxClipDuration: its curve branch reads clip.duration, still the old length here.
+  const max = isTimeBased(clip) && media && media.duration > 0 ? Math.max(0, (usableDuration(media, clip) - clip.in) / speed) : Infinity;
   if (duration > max) duration = max;
-  for (const prop of Object.keys(clip.keyframes) as (keyof Clip['keyframes'])[]) {
-    const ratio = duration / (oldEnd - clip.start);
-    for (const k of clip.keyframes[prop] ?? []) k.t *= ratio;
+  // Keyframes keep their place in the clip; a clip of no length has none to keep (0/0 gave NaN).
+  if (oldLen > 0) {
+    const ratio = duration / oldLen;
+    for (const prop of Object.keys(clip.keyframes) as (keyof Clip['keyframes'])[]) {
+      for (const k of clip.keyframes[prop] ?? []) k.t *= ratio;
+    }
   }
   clip.duration = duration;
   shiftClipsAfter(track, oldEnd, clipEnd(clip) - oldEnd, clip.id);
@@ -169,7 +202,7 @@ export function rippleTrimStart(track: Track, clipId: string, delta: number): vo
   const clip = track.clips.find((c) => c.id === clipId);
   if (!clip) return;
   const oldEnd = clipEnd(clip);
-  clip.in = Math.max(0, clip.in + delta * clip.speed);
+  dropHead(clip, delta);
   clip.duration -= delta;
   shiftKeyframes(clip, -delta);
   for (const c of track.clips) if (c.id !== clipId && c.start >= oldEnd - EPS) c.start -= delta;
@@ -186,10 +219,14 @@ export function rollEdit(track: Track, leftId: string, rightId: string, cut: num
   sortClips(track);
 }
 
-/** Slip: shows a different part of the source without moving the clip. */
+/**
+ * Slip: shows a different part of the source without moving the clip. A clip that already asks for
+ * more than its file has is not pulled back by a slip towards the end (it was pulled back by the
+ * overhang on a mere click).
+ */
 export function slipClip(clip: Clip, sourceDelta: number, media: MediaAsset | undefined): void {
-  const max = media && media.duration > 0 ? Math.max(0, media.duration - clip.duration * clip.speed) : Infinity;
-  clip.in = Math.min(max, Math.max(0, clip.in + sourceDelta));
+  const max = media && media.duration > 0 ? Math.max(0, usableDuration(media, clip) - clip.duration * clip.speed) : Infinity;
+  clip.in = Math.min(Math.max(max, clip.in), Math.max(0, clip.in + sourceDelta));
 }
 
 /** Slide: moves a clip between its neighbours, which give up or take the difference. */
@@ -229,8 +266,8 @@ export function trimBounds(
   let minStart = prevEnd;
   let maxEnd = nextStart;
   if (isTimeBased(clip) && media && media.duration > 0) {
-    minStart = Math.max(minStart, clip.start - clip.in / clip.speed);
-    maxEnd = Math.min(maxEnd, clip.start + maxClipDuration(clip, media));
+    minStart = Math.max(minStart, clip.start - headRoom(clip));
+    maxEnd = Math.min(maxEnd, clip.start + maxClipDuration(clip, usableMedia(media, clip)));
   }
   return {
     minStart: Math.max(0, minStart),

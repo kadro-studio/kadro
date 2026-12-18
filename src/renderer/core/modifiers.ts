@@ -8,6 +8,8 @@ export type MaskKind = 'linear' | 'circle' | 'clock';
  * linear: visible where dot(pos, dir) <= offset
  * circle: visible inside radius around centre (aspect corrected)
  * clock:  visible where the clockwise angle from 12 o'clock < progress
+ * As a Modifier's boxMask the same numbers run across the layer's own box instead,
+ * and a circle keeps its eased progress in `progress` (inBox gives its radius).
  */
 export interface Mask {
   kind: MaskKind;
@@ -33,12 +35,18 @@ export interface Modifier {
   /** Mix towards a solid colour: [r, g, b, amount], 0..1. */
   fade: [number, number, number, number] | null;
   mask: Mask | null;
+  /**
+   * The reveal of an in/out animation ('wipe', 'iris') in the layer's visible,
+   * cropped box: 0..1 across it, origin top-left, turning and scaling with the
+   * layer. Applied on top of `mask` (a transition's, in frame space).
+   */
+  boxMask: Mask | null;
   /** Fraction of text characters revealed. */
   reveal: number;
 }
 
 export function identity(): Modifier {
-  return { dx: 0, dy: 0, scale: 1, rotation: 0, opacity: 1, blur: 0, fade: null, mask: null, reveal: 1 };
+  return { dx: 0, dy: 0, scale: 1, rotation: 0, opacity: 1, blur: 0, fade: null, mask: null, boxMask: null, reveal: 1 };
 }
 
 export function combine(a: Modifier, b: Modifier): Modifier {
@@ -53,6 +61,7 @@ export function combine(a: Modifier, b: Modifier): Modifier {
     blur: a.blur + b.blur,
     fade,
     mask: b.mask ?? a.mask,
+    boxMask: b.boxMask ?? a.boxMask,
     reveal: Math.min(a.reveal, b.reveal),
   };
 }
@@ -89,4 +98,17 @@ export function clockWipe(p: number, feather = 0.01): Mask {
   m.progress = p;
   m.feather = feather;
   return m;
+}
+
+/** An iris for a boxMask: it opens from the box's centre as p goes 0 -> 1 (the radius comes from inBox). */
+export function boxIris(p: number, feather = 0.02): Mask {
+  const m = emptyMask('circle');
+  m.progress = p;
+  m.feather = feather;
+  return m;
+}
+
+/** A boxMask's numbers for a box of `aspect` (w/h): an iris gets the radius reaching that box's corners. */
+export function inBox(m: Mask, aspect: number): Mask {
+  return m.kind === 'circle' ? circleWipe(m.progress, aspect, m.feather) : m;
 }

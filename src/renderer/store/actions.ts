@@ -27,19 +27,23 @@ import {
   rippleDelete,
   setClipSpeed,
 } from '../core/edit';
-import { edgePartners, insertGap, relink, splitLinked, withPartners } from '../core/links';
+import { edgePartners, insertGap, partnersOf, relink, speedRatio, splitLinked, withPartners } from '../core/links';
+import { clipLabel, reversedName } from '../core/clipNames';
+import { carryBeatSettings, stillPlays } from '../core/mediaswap';
 import { TEXT_PRESETS } from '../core/textPresets';
 import { clamp, EPS, snapToFrame } from '../core/time';
-import type { Clip, ClipType, FadeCurve, Marker, MediaAsset, Project, ShapeKind, Track, TrackKind } from '../core/types';
+import type { Clip, ClipType, Crop, FadeCurve, Marker, MediaAsset, Project, ShapeKind, Track, TrackKind } from '../core/types';
 import type { I18nKey } from '../i18n';
 import { clipHasAudio } from '../core/scene';
+import { hasCurve, MAX_SPEED, MIN_SPEED, mirrorCurve, smoothOf, sourceTimeAt, speedRange } from '../core/speed';
 import { clearWaveforms } from '../engine/waveforms';
 import { api } from '../api';
 import { ask, askText } from './prompt';
 import { APP_NAME } from '../../shared/brand';
 import { t, useLang } from '../i18n';
 import { fxName } from '../engine/fx/types';
-import { analyzeMedia, errText, importFiles } from './media';
+import { analyzeMedia, confirmTransparent, errText, importFiles } from './media';
+import { toolFailText } from './readFail';
 import {
   commitPreview,
   edit,
@@ -124,6 +128,38 @@ function soundTrackFor(d: Draft<Project>, video: Track, sound: Clip, insert: boo
   if (same && !same.locked && (insert || isFree(same, sound.start, clipEnd(sound)))) return same;
   const free = insert ? undefined : audio.find((tr) => !tr.locked && isFree(tr, sound.start, clipEnd(sound)));
   return free ?? addTrackDraft(d, 'audio');
+}
+
+/**
+ * Audio track for a video's sound when it is detached, so the mix sounds as it did: a track as soloed
+ * as the video's, not muted, at the video track's volume or at 1. The same-number track when it fits,
+ * else any that fits, else a new one (soloed when the video's track is). `gain` is what the sound's
+ * volume is multiplied by: the video track's volume, unless the track plays at that volume already.
+ */
+function detachTrackFor(d: Draft<Project>, video: Track, sound: Clip): { track: Track; gain: number } {
+  const audio = d.tracks.filter((tr) => tr.kind === 'audio');
+  const same = audio[d.tracks.filter((tr) => tr.kind === 'video').indexOf(video)];
+  const solo = !!video.solo;
+  const fits = (tr: Track) =>
+    !tr.locked && !tr.muted && !!tr.solo === solo && (tr.volume === video.volume || tr.volume === 1) && isFree(tr, sound.start, clipEnd(sound));
+  let track = same && fits(same) ? same : audio.find(fits);
+  if (!track) {
+    track = addTrackDraft(d, 'audio');
+    if (solo) track.solo = true;
+  }
+  return { track, gain: track.volume === video.volume || !Number.isFinite(video.volume) ? 1 : video.volume };
+}
+
+/** A detached sound as its video's track played it: muted with that track, its volume and volume keys times `gain`. */
+function asPlayed(audio: Clip, muted: boolean, gain: number): Clip {
+  if (!muted && gain === 1) return audio;
+  const keys = audio.keyframes.volume;
+  return {
+    ...audio,
+    muted: audio.muted || muted,
+    volume: audio.volume * gain,
+    keyframes: keys ? { ...audio.keyframes, volume: keys.map((k) => ({ ...k, v: k.v * gain })) } : audio.keyframes,
+  };
 }
 
 /** Puts a new clip on the timeline; `sound` is a video's own sound, placed on an audio track below it. */
@@ -568,6 +604,8 @@ export function pasteAttributes(groups: AttrGroup[]): void {
       c.bgFill = src.bgFill;
       c.bgColor = src.bgColor;
       c.bgBlur = src.bgBlur;
+      if (src.motionBlur) c.motionBlur = src.motionBlur;
+      else delete c.motionBlur;
       for (const p of ['x', 'y', 'scale', 'rotation', 'opacity'] as const) {
         if (src.keyframes[p]) c.keyframes[p] = clone(src.keyframes[p]);
         else delete c.keyframes[p];
@@ -592,6 +630,8 @@ export function pasteAttributes(groups: AttrGroup[]): void {
       c.animIn = clone(src.animIn);
       c.animOut = clone(src.animOut);
       c.transition = clone(src.transition);
+      if (src.animLoop) c.animLoop = clone(src.animLoop);
+      else delete c.animLoop;
     }
     if (g.has('audio')) {
       c.volume = src.volume;
@@ -609,11 +649,16 @@ export function selectAll(): void {
   select(p.tracks.filter((tr) => !tr.locked).flatMap((tr) => tr.clips.map((c) => c.id)));
 }
 
-/** Moves a video's sound to a linked clip on an audio track; the video itself falls silent. */
-export function detachAudio(clipId: string): void {
-  const p = st().project;
+/**
+ * The sound clip a video's sound moves to, and the change that puts it on an audio
+ * track and silences the video (to run inside an edit, alone or with more changes).
+ * Null when the clip is no video with sound of its own. Built from the saved state
+ * `p`, as drafts cannot be cloned. The preview and the export sound as before: the
+ * sound keeps what the video's track did to it (muted, soloed, its volume).
+ */
+export function prepareDetach(p: Project, clipId: string): { audio: Clip; apply: (d: Draft<Project>) => void } | null {
   const f = findClip(p, clipId);
-  if (!f || f.clip.type !== 'video' || !clipHasAudio(f.clip, mediaMap(p))) return;
+  if (!f || f.clip.type !== 'video' || !clipHasAudio(f.clip, mediaMap(p))) return null;
   const src = f.clip;
   const link = src.link ?? uid();
   const audio = makeClip('audio', {
@@ -623,6 +668,7 @@ export function detachAudio(clipId: string): void {
     duration: src.duration,
     in: src.in,
     speed: src.speed,
+    ...(src.speedCurve ? { speedCurve: structuredClone(src.speedCurve) } : {}),
     volume: src.volume,
     muted: src.muted,
     fadeIn: src.fadeIn,
@@ -633,15 +679,26 @@ export function detachAudio(clipId: string): void {
     keyframes: src.keyframes.volume ? { volume: structuredClone(src.keyframes.volume) } : {},
     link,
   });
-  edit((d) => {
-    const v = d.tracks.flatMap((x) => x.clips).find((c) => c.id === clipId);
-    const vt = d.tracks.find((x) => x.clips.some((c) => c.id === clipId));
-    if (!v || !vt) return;
-    insertClip(soundTrackFor(d, vt, audio, false), audio);
-    v.detached = true;
-    v.link = link;
-  });
-  select([clipId, audio.id]);
+  return {
+    audio,
+    apply: (d) => {
+      const v = d.tracks.flatMap((x) => x.clips).find((c) => c.id === clipId);
+      const vt = d.tracks.find((x) => x.clips.some((c) => c.id === clipId));
+      if (!v || !vt) return;
+      const { track, gain } = detachTrackFor(d, vt, audio);
+      insertClip(track, asPlayed(audio, !!vt.muted, gain));
+      v.detached = true;
+      v.link = link;
+    },
+  };
+}
+
+/** Moves a video's sound to a linked clip on an audio track; the video itself falls silent. */
+export function detachAudio(clipId: string): void {
+  const s = prepareDetach(st().project, clipId);
+  if (!s) return;
+  edit(s.apply);
+  select([clipId, s.audio.id]);
 }
 
 /** Gives a video whose separate sound was deleted its own sound back. */
@@ -694,19 +751,150 @@ export function setFade(clipId: string, side: 'in' | 'out', patch: { len?: numbe
   });
 }
 
-/** Recipe that changes playback speed; the linked sound or picture keeps pace. */
-export function speedRecipe(clipId: string, speed: number): (d: Draft<Project>) => void {
-  const p = st().project;
-  const ids = (st().linking ? withPartners(p, [clipId]) : [clipId]).filter((id) => {
+/**
+ * The stored mean speeds a clip can take: 0.1×–16× without a speed curve; with
+ * one, the means at which the curve's slowest and fastest moments stay within
+ * 0.1×–16× (the moments scale with the mean). A curve that swings wider than those
+ * limits allow (a hand-made file) gets 0.1×–16×, as a curve edit gives it.
+ */
+function speedLimits(c: Clip | undefined): { lo: number; hi: number; curved: boolean } {
+  if (!c || !hasCurve(c)) return { lo: MIN_SPEED, hi: MAX_SPEED, curved: false };
+  const r = speedRange(c);
+  const lo = (MIN_SPEED * c.speed) / r.min;
+  const hi = (MAX_SPEED * c.speed) / r.max;
+  return lo > 0 && lo <= hi ? { lo, hi, curved: true } : { lo: MIN_SPEED, hi: MAX_SPEED, curved: false };
+}
+
+/**
+ * A limit that a speed curve sets, moved inward onto the speed field's 0.01× steps (the field shows a
+ * stored speed divided by the clip's smoothing factor `k`): the speed stopped there, the field and the
+ * message then show one number, and that number typed back is taken as it is. A limit within rounding
+ * of a step is that step.
+ */
+function onFieldStep(v: number, k: number, up: boolean): number {
+  const x = (v / k) * 100;
+  const n = Math.round(x);
+  return ((Math.abs(x - n) <= 1e-9 ? n : up ? Math.ceil(x) : Math.floor(x)) / 100) * k;
+}
+
+/** The clips a speed change moves (this one first), each one's speed relative to it, and the speeds they get. */
+function fitSpeed(p: Project, clipId: string, speed: number, linking: boolean) {
+  const ids = (linking ? withPartners(p, [clipId]) : [clipId]).filter((id) => {
     const type = findClip(p, id)?.clip.type;
     return type === 'video' || type === 'audio';
   });
+  const main = findClip(p, clipId)?.clip;
+  const tol = 0.5 / p.settings.fps;
+  const clips = ids.map((id) => findClip(p, id)?.clip);
+  const ratios = clips.map((member) => (main && member ? speedRatio(main, member, tol) : 1));
+  const limits = clips.map(speedLimits);
+  // What the limits of clips without a curve give (all there was before curves were looked at).
+  let plainLo = Math.max(...ratios.map((r) => MIN_SPEED / r));
+  let plainHi = Math.min(...ratios.map((r) => MAX_SPEED / r));
+  const plainRoom = plainLo <= plainHi;
+  if (!plainRoom) [plainLo, plainHi] = [MIN_SPEED, MAX_SPEED];
+  // One range for all: no member may leave the speeds it can take.
+  let exactLo = Math.max(...ratios.map((r, i) => limits[i].lo / r));
+  let exactHi = Math.min(...ratios.map((r, i) => limits[i].hi / r));
+  // Linked clips at different speeds whose curves leave them no speed in common: any speed would take one of them
+  // past its range or give the two different lengths, so the speeds stay (speedLimitText says why). An empty range
+  // without curves (a hand-made smoothing factor) falls back to this clip's own, as before curves were looked at.
+  const apart = plainRoom && !(exactLo <= exactHi);
+  if (!(exactLo <= exactHi)) ({ lo: exactLo, hi: exactHi } = speedLimits(main));
+  // A side that a curve sets goes onto the field's steps (onFieldStep); one that only the plain limits set stays as it was.
+  const k = main ? smoothOf(main) : 1;
+  let lo = exactLo === plainLo ? exactLo : onFieldStep(exactLo, k, true);
+  let hi = exactHi === plainHi ? exactHi : onFieldStep(exactHi, k, false);
+  if (!(lo <= hi)) [lo, hi] = [exactLo, exactHi];
+  const s = apart && main ? main.speed : clamp(speed, lo, hi);
+  const speeds = apart ? clips.map((c) => c?.speed ?? s) : ratios.map((r, i) => (r === 1 && !limits[i].curved ? s : clamp(s * r, limits[i].lo, limits[i].hi)));
+  return { ids, clips, ratios, limits, plainLo, plainHi, exactLo, exactHi, lo, hi, s, speeds, apart };
+}
+
+/**
+ * Recipe that changes playback speed (`speed` is the clip's own stored speed);
+ * the linked sound or picture keeps pace. A partner over the same stretch keeps
+ * its ratio to this clip (the sound of a smoothed picture runs slower than the
+ * copy), and the speed is limited so that every member stays within 0.1×–16×:
+ * a clip with a speed curve at every moment of it (speedLimits; a limit a curve
+ * sets lies on the speed field's 0.01× steps, onFieldStep; speedLimitText says
+ * when that limited the speed). Without curves the limits are 0.1×–16× as before.
+ * Linked clips whose curves leave them no speed in common keep their speeds.
+ */
+export function speedRecipe(clipId: string, speed: number): (d: Draft<Project>) => void {
+  const p = st().project;
+  const { ids, speeds, apart } = fitSpeed(p, clipId, speed, st().linking);
+  if (apart) return () => {};
   return (d) => {
-    for (const id of ids) {
+    ids.forEach((id, i) => {
       const mediaId = findClip(p, id)?.clip.mediaId;
-      setClipSpeed(d, id, clamp(speed, 0.1, 16), mediaId ? p.media.find((m) => m.id === mediaId) : undefined);
-    }
+      setClipSpeed(d, id, speeds[i], mediaId ? p.media.find((m) => m.id === mediaId) : undefined);
+    });
   };
+}
+
+/** A speed as the speed texts show it: two decimals, two significant digits below 0.1×. */
+function speedText(v: number): string {
+  return `${v < 0.1 ? +v.toPrecision(2) : +v.toFixed(2)}×`;
+}
+
+/**
+ * The message for a speed that speedRecipe(clipId, speed) limits because of a
+ * speed curve (this clip's or a linked clip's: its slowest or fastest moment
+ * would leave 0.1×–16×); null when the curves change nothing, as for clips
+ * without one. Speeds are in the clip's shown units (a smoothed clip's stored
+ * speed divided by its factor), as the speed field shows them; the speed it
+ * stopped at and the means it can take are on the field's steps (onFieldStep).
+ * Linked clips whose curves leave them no speed in common: why the speeds stay.
+ */
+export function speedLimitText(clipId: string, speed: number): string | null {
+  const p = st().project;
+  const main = findClip(p, clipId)?.clip;
+  if (!main || !Number.isFinite(speed)) return null;
+  const fit = fitSpeed(p, clipId, speed, st().linking);
+  const at = fit.ids.indexOf(clipId);
+  if (at < 0 || !fit.limits.some((l) => l.curved)) return null;
+  if (fit.apart) return t('speed.curveApart');
+  // What clips without a curve would have got (all there was before curves were looked at).
+  const s0 = clamp(speed, fit.plainLo, fit.plainHi);
+  const plain = fit.ratios.map((r) => (r === 1 ? s0 : clamp(s0 * r, MIN_SPEED, MAX_SPEED)));
+  const near = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b));
+  if (fit.speeds.every((v, i) => near(v, plain[i]))) return null;
+  // The curve that stopped it: the one whose limit is the side reached (this clip's own first; the side as the curves set it, before it went onto the field's steps).
+  const up = fit.s > s0;
+  const bound = (i: number) => (up ? fit.limits[i].lo : fit.limits[i].hi) / fit.ratios[i];
+  const order = [at, ...fit.ids.map((_, i) => i).filter((i) => i !== at)];
+  const by =
+    order.find((i) => fit.limits[i].curved && (near(fit.s, s0) ? !near(fit.speeds[i], plain[i]) : near(bound(i), up ? fit.exactLo : fit.exactHi))) ??
+    order.find((i) => fit.limits[i].curved)!;
+  const k = smoothOf(main);
+  // A partner with this clip's curve (picture and sound curved by one edit) follows it: then it is this clip's curve that has no room.
+  const follows = (i: number) => i === at || (fit.limits[i].curved && sameShape(fit.clips[i], main));
+  const own = follows(by);
+  let lo = MIN_SPEED / smoothOf(fit.clips[by] ?? main);
+  let hi = MAX_SPEED / smoothOf(fit.clips[by] ?? main);
+  if (own) {
+    // This clip's moments, as each clip that follows its curve plays them, must stay within 0.1×–16×.
+    const same = fit.ids.map((_, i) => i).filter(follows);
+    const a = Math.max(...same.map((i) => MIN_SPEED / fit.ratios[i])) / k;
+    const b = Math.min(...same.map((i) => MAX_SPEED / fit.ratios[i])) / k;
+    [lo, hi] = a <= b ? [a, b] : [MIN_SPEED / k, MAX_SPEED / k];
+  }
+  return t(own ? 'speed.curveLimit' : 'speed.curveLimitLinked', {
+    speed: speedText(fit.s / k),
+    min: speedText(fit.lo / k),
+    max: speedText(fit.hi / k),
+    lo: speedText(lo),
+    hi: speedText(hi),
+  });
+}
+
+/** The same speed curve (one edit gives a picture and its sound the same points; a saved file, equal ones). */
+function sameShape(a: Clip | undefined, b: Clip): boolean {
+  const x = a?.speedCurve;
+  const y = b.speedCurve;
+  if (!x || !y) return false;
+  return x === y || (x.length === y.length && x.every((q, i) => Math.abs(q.x - y[i].x) <= 1e-9 && Math.abs(q.v - y[i].v) <= 1e-9 * Math.abs(y[i].v)));
 }
 
 export function setSpeed(clipId: string, speed: number): void {
@@ -829,45 +1017,199 @@ function clipUnderPlayhead(types: Clip['type'][]): { clip: Clip; track: Track } 
   return null;
 }
 
-/** Inserts a still of the current frame, pushing the rest of the track right. */
-export async function freezeFrame(seconds = 3): Promise<void> {
+/** The frame under the playhead as a still in the media bin, with the clip it came from. */
+export interface FrozenFrame {
+  clip: Clip;
+  trackId: string;
+  media: MediaAsset;
+  still: MediaAsset;
+  at: number;
+}
+
+/** Takes the frame of the video under the playhead as a still picture (nothing on the timeline changes yet). */
+export async function grabFrozenFrame(): Promise<FrozenFrame | null> {
   const f = clipUnderPlayhead(['video']);
   if (!f) {
     toast(t('toast.noClipAtPlayhead'));
-    return;
+    return null;
   }
   const m = st().project.media.find((x) => x.id === f.clip.mediaId);
-  if (!m) return;
+  if (!m) return null;
   const at = snapToFrame(st().playhead, fps());
-  const sourceTime = Math.min(m.duration - 0.5 / fps(), f.clip.in + (at - f.clip.start) * f.clip.speed);
-  try {
-    const png = await api.extractFrame(m.path, Math.max(0, sourceTime));
-    const [still] = await importFiles([png]);
-    if (!still) return;
-    const freeze = makeClip('image', {
-      name: `${t('tool.freeze')} · ${m.name}`,
-      mediaId: still.id,
-      start: at,
+  const sourceTime = Math.min(m.duration - 0.5 / fps(), sourceTimeAt(f.clip, at - f.clip.start));
+  // A frame that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+  const png = await api.extractFrame(m.path, Math.max(0, sourceTime)).catch((e: unknown) => {
+    throw new Error(toolFailText(e, clipLabel(st().project, f.clip)));
+  });
+  const [still] = await importFiles([png], frozenName(f.clip));
+  return still ? { clip: f.clip, trackId: f.track.id, media: m, still, at } : null;
+}
+
+/**
+ * The frozen frame's name, «Freeze frame · name» (`what`: the cut-out's «Hero»): the clip as the timeline
+ * shows it, not its file (a processed clip's file has a cache or work file name).
+ */
+function frozenName(clip: Clip, what: I18nKey = 'tool.freeze'): string {
+  return `${t(what)} · ${clipLabel(st().project, clip)}`;
+}
+
+/** Sides of a picture (as the file stores it, before any flip). */
+export interface PictureEdges {
+  left: boolean;
+  top: boolean;
+  right: boolean;
+  bottom: boolean;
+}
+
+/** A crop far below a pixel that still counts as a crop (paddedRect leaves a side open below 1e-6). */
+const HAIR_CROP = 1e-4;
+
+/**
+ * The cut-out's crop: where the person runs into the edge of the frame, the outline would draw a line
+ * along that edge, outside the picture (seen while the cut-out pops in). A hair of crop there closes
+ * the side, so effects stop at it. `edges` are sides of the picture; a flipped clip shows them mirrored.
+ */
+export function heroCrop(crop: Crop, edges: PictureEdges, flipH: boolean, flipV: boolean): Crop {
+  const out = { ...crop };
+  const close = (side: keyof Crop) => (out[side] = Math.max(out[side], HAIR_CROP));
+  if (edges.left) close(flipH ? 'right' : 'left');
+  if (edges.right) close(flipH ? 'left' : 'right');
+  if (edges.top) close(flipV ? 'bottom' : 'top');
+  if (edges.bottom) close(flipV ? 'top' : 'bottom');
+  return out;
+}
+
+/** A clip's colour grade, deep-copied: pasteAttributes' 'color' group without the key and the blend mode. */
+function gradeOf(c: Clip): Pick<Clip, 'adjust' | 'filter' | 'lut' | 'wheels' | 'curves' | 'hsl'> {
+  return structuredClone({ adjust: c.adjust, filter: c.filter, lut: c.lut, wheels: c.wheels, curves: c.curves, hsl: c.hsl });
+}
+
+/**
+ * Puts a frozen frame into the timeline for `seconds`: later clips of its
+ * track move right. With `hero` (the same frame with its background removed)
+ * the frozen picture is dimmed and blurred, and the cut-out stands in front of
+ * it on a track above, outlined and slowly coming closer. Both pictures keep the
+ * clip's colour grade (correction, filter, LUT, curves, HSL, wheels), so they
+ * match the footage before and after; only the frozen frame keeps the key and
+ * the blend mode. `edges`: the sides of the picture the cut-out touches (see
+ * heroCrop). One undo step.
+ */
+export function placeFrozenFrame(g: FrozenFrame, seconds: number, hero?: MediaAsset, edges?: PictureEdges): void {
+  const src = g.clip;
+  const freeze = makeClip('image', {
+    name: frozenName(src),
+    mediaId: g.still.id,
+    start: g.at,
+    duration: seconds,
+    transform: structuredClone(src.transform),
+    crop: structuredClone(src.crop),
+    ...gradeOf(src),
+    chroma: structuredClone(src.chroma),
+    blend: src.blend,
+    keyframes: {},
+  });
+  let front: Clip | null = null;
+  if (hero) {
+    freeze.adjust = { ...freeze.adjust, brightness: freeze.adjust.brightness - 22, saturation: freeze.adjust.saturation - 40, blur: Math.max(freeze.adjust.blur, 16) };
+    const s = src.transform.scale;
+    front = makeClip('image', {
+      name: frozenName(src, 'ai.heroName'),
+      mediaId: hero.id,
+      start: g.at,
       duration: seconds,
-      transform: structuredClone(f.clip.transform),
-      crop: structuredClone(f.clip.crop),
-      adjust: structuredClone(f.clip.adjust),
-      filter: structuredClone(f.clip.filter),
-      chroma: structuredClone(f.clip.chroma),
-      blend: f.clip.blend,
-      keyframes: {},
+      transform: structuredClone(src.transform),
+      crop: structuredClone(src.crop),
+      // Its own copy of the original grade (not the dimmed one above); no key, no blend: the matte is its alpha.
+      ...gradeOf(src),
+      keyframes: {
+        scale: [
+          { t: 0, v: s * 1.02, ease: 'easeOut' },
+          { t: seconds, v: s * 1.09, ease: 'linear' },
+        ],
+      },
+      animIn: { type: 'pop', duration: Math.min(0.35, seconds / 2) },
+      effects: [{ id: uid(), type: 'fx.outline', enabled: true, params: {} }],
     });
-    edit((d) => {
-      const tr = trackIn(d, f.track.id);
-      if (!tr) return;
-      // The linked sound gets the same pause, so it stays in sync after the frozen frame.
-      insertGap(d, [tr.id], at, seconds, frameLen(), st().linking);
-      insertClip(tr, freeze);
-    });
-    select([freeze.id]);
+    if (edges) front.crop = heroCrop(front.crop, edges, src.transform.flipH, src.transform.flipV);
+  }
+  edit((d) => {
+    const tr = trackIn(d, g.trackId);
+    if (!tr) return;
+    // The linked sound gets the same pause, so it stays in sync after the frozen frame.
+    insertGap(d, [tr.id], g.at, seconds, frameLen(), st().linking);
+    insertClip(tr, freeze);
+    if (!front) return;
+    // The cut-out goes on a track above: the nearest one that is free here, or a new one.
+    const videos = d.tracks.filter((x) => x.kind === 'video');
+    const above = videos.slice(videos.findIndex((x) => x.id === tr.id) + 1).find((x) => !x.locked && isFree(x, g.at, g.at + seconds));
+    insertClip(above ?? addTrackDraft(d, 'video'), front);
+  });
+  select([front ? front.id : freeze.id]);
+}
+
+/** Inserts a still of the current frame, pushing the rest of the track right. */
+export async function freezeFrame(seconds = 3): Promise<void> {
+  try {
+    const g = await grabFrozenFrame();
+    if (g) placeFrozenFrame(g, seconds);
   } catch (e) {
     toast(errText(e), 'error');
   }
+}
+
+/**
+ * For a tool that asked a question or made a copy since it read `was` (its clips as they were then):
+ * true, with a toast that says so, when one of them no longer plays what it played (cut, trimmed,
+ * removed, given another file; with `trackId`, also moved: see stillPlays). The tool then stops
+ * without swapping anything.
+ */
+export function clipsChanged(was: Clip[], tool: I18nKey, trackId?: string): boolean {
+  const p = st().project;
+  if (was.every((c) => stillPlays(p, c, trackId))) return false;
+  toast(t('tool.clipChanged', { tool: t(tool) }), 'error');
+  return true;
+}
+
+/**
+ * True when `sound` (playing `file`) is the sound of the smooth `picture` (playing `copy`): played as
+ * fast as the picture's recording (the copy has k frames for each frame of it) from the moment the
+ * picture shows, as the copy's record maps it back (MediaAsset.smoothOf). That holds for the source
+ * file as smoothSlowMotion handed it over and for a copy of the whole of it with the same timing
+ * (Reduce noise), but not once the sound was reversed on its own (a copy of its stretch only, played
+ * from 0). `source` is the record's file, when it is still in the media.
+ */
+function isSmoothSound(picture: Clip, copy: MediaAsset, sound: Clip, file: MediaAsset, source?: MediaAsset): boolean {
+  const src = copy.smoothOf;
+  const k = src ? src.k : smoothOf(picture);
+  const paced = Math.abs(sound.speed * k - picture.speed) <= 1e-3 * picture.speed;
+  // A copy without the record (made before copies kept it, or a reversed one): its sound came from a video file.
+  if (!src) return file.hasVideo && paced;
+  if (src.media === file.id) return true;
+  const whole = !source || !(source.duration > 0) || Math.abs(file.duration - source.duration) <= Math.max(0.1, source.duration * 0.01);
+  return paced && whole && Math.abs(sound.in - (src.from + picture.in / src.k)) <= 1e-3;
+}
+
+/**
+ * The linked clip that plays a smooth clip's other half over the same stretch: the sound of a smooth
+ * picture (smoothSlowMotion hands it to a linked audio clip on the copy's source file), or the picture
+ * of that sound (see isSmoothSound). It plays another file than `clip`, so it is reversed from its own
+ * file. Other sound linked to the picture (music, a voice-over) is not its sound and is left alone.
+ */
+function smoothHalves(p: Project, clip: Clip): { clip: Clip; media: MediaAsset }[] {
+  const out: { clip: Clip; media: MediaAsset }[] = [];
+  const mediaOf = (c: Clip) => p.media.find((x) => x.id === c.mediaId);
+  for (const { clip: c } of partnersOf(p, clip)) {
+    if ((c.type !== 'video' && c.type !== 'audio') || c.type === clip.type) continue;
+    const [picture, sound] = clip.type === 'video' ? [clip, c] : [c, clip];
+    if (smoothOf(picture) <= 1) continue;
+    if (Math.abs(c.start - clip.start) > 1e-3 || Math.abs(c.duration - clip.duration) > 1e-3) continue;
+    const copy = mediaOf(picture);
+    const file = mediaOf(sound);
+    const source = copy?.smoothOf && p.media.find((x) => x.id === copy.smoothOf?.media);
+    if (!copy || !file || !isSmoothSound(picture, copy, sound, file, source || undefined)) continue;
+    out.push({ clip: c, media: c === sound ? file : copy });
+  }
+  return out;
 }
 
 /** Replaces a clip's media with a reversed copy of the range it uses. */
@@ -877,23 +1219,61 @@ export async function reverseClip(clipId: string): Promise<void> {
   if (!f || (f.clip.type !== 'video' && f.clip.type !== 'audio')) return;
   const m = p.media.find((x) => x.id === f.clip.mediaId);
   if (!m) return;
-  toast(t('toast.reversing', { name: m.name }));
+  // A linked partner playing the same part of the same file is reversed with it.
+  const same = (c: Clip) =>
+    c.mediaId === f.clip.mediaId && Math.abs(c.in - f.clip.in) < 1e-3 && Math.abs(c.duration * c.speed - f.clip.duration * f.clip.speed) < 1e-3;
+  const ids = st().linking && m.hasAudio ? withPartners(p, [clipId]).filter((id) => { const g = findClip(p, id); return g && same(g.clip); }) : [clipId];
+  // Each part gets its own reversed copy: the clip with its partners, and the other half of a smooth clip.
+  const parts = [{ clip: f.clip, media: m, ids }];
+  if (st().linking) for (const h of smoothHalves(p, f.clip)) if (!ids.includes(h.clip.id)) parts.push({ ...h, ids: [h.clip.id] });
+  // Nothing on a locked track changes, nor the half of the pair that is: Reverse stops before it asks or
+  // makes anything (as Boomerang and the dynamic tools leave locked tracks alone).
+  if (parts.some((part) => part.ids.some((id) => findClip(p, id)?.track.locked))) {
+    toast(t('dyn.clipLocked'), 'error');
+    return;
+  }
+  // The reversed copy is opaque. Reversing only the sound of a transparent file is still fine.
+  for (const part of parts) {
+    if (part.ids.some((id) => findClip(p, id)?.clip.type === 'video') && !(await confirmTransparent(part.media, 'tool.reverse'))) return;
+  }
+  // The clips as read: the timeline stays editable while the copies are made (and a question was open).
+  const was = parts.flatMap((part) => part.ids.map((id) => findClip(p, id)?.clip)).filter((c): c is Clip => !!c);
+  if (clipsChanged(was, 'tool.reverse')) return;
+  // Named as the timeline shows the clip: a copy's file name is a cache or work file name.
+  toast(t('toast.reversing', { name: clipLabel(p, f.clip) }));
   try {
-    const out = await api.reverseRange(m.path, f.clip.in, f.clip.duration * f.clip.speed, m.hasAudio);
-    const [rev] = await importFiles([out]);
-    if (!rev) return;
-    // A linked partner playing the same part of the same file is reversed with it.
-    const same = (c: Clip) =>
-      c.mediaId === f.clip.mediaId && Math.abs(c.in - f.clip.in) < 1e-3 && Math.abs(c.duration * c.speed - f.clip.duration * f.clip.speed) < 1e-3;
-    const ids = st().linking && m.hasAudio ? withPartners(p, [clipId]).filter((id) => { const g = findClip(p, id); return g && same(g.clip); }) : [clipId];
-    updateClips(ids, (c) => {
-      c.mediaId = rev.id;
-      c.in = 0;
-      c.name = `${m.name} (${t('tool.reverse').toLowerCase()})`;
+    const revs: MediaAsset[] = [];
+    for (const part of parts) {
+      const out = await api.reverseRange(part.media.path, part.clip.in, part.clip.duration * part.clip.speed, part.media.hasAudio);
+      // A copy that cannot be read is named as its clip would have been, not by its cache name.
+      const [rev] = await importFiles([out], reversedName(clipLabel(p, part.clip)));
+      if (!rev) return;
+      revs.push(rev);
+    }
+    // A copy only fits the clips it was made for (the copies stay in the media, the import's own step).
+    if (clipsChanged(was, 'tool.reverse')) return;
+    // One step: every part is swapped, then the beat settings follow the copies.
+    edit((d) => {
+      parts.forEach((part, i) => {
+        const set = new Set(part.ids);
+        for (const tr of d.tracks) {
+          for (const c of tr.clips) {
+            if (!set.has(c.id)) continue;
+            // Each clip keeps its own name (not the file's: a copy's is a cache name), tagged.
+            c.name = reversedName(clipLabel(d, c));
+            c.mediaId = revs[i].id;
+            c.in = 0;
+            // Played backwards, the speed curve runs backwards too.
+            if (c.speedCurve) c.speedCurve = mirrorCurve(c.speedCurve);
+          }
+        }
+      });
+      parts.forEach((part, i) => carryBeatSettings(d, part.media.id, revs[i].id));
     });
     toast(t('toast.reversed'), 'success');
   } catch (e) {
-    toast(errText(e), 'error');
+    // The clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3, round 2e).
+    toast(toolFailText(e, clipLabel(p, f.clip)), 'error');
   }
 }
 

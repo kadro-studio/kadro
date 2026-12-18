@@ -34,9 +34,23 @@ function parse(f: ModFile): ModEntry {
   }
 }
 
+/**
+ * A catalogue mod installed before its file said whether it moves the picture (FxDef.moves)
+ * takes that from the catalogue's copy with the same id and the very same shader.
+ */
+export function withCatalogMoves(installed: ModEntry[], catalog: ModEntry[]): ModEntry[] {
+  return installed.map((m) => {
+    const def = m.def;
+    if (!def || def.moves !== undefined) return m;
+    const same = catalog.find((c) => c.def?.id === def.id && c.def.glsl === def.glsl)?.def;
+    return typeof same?.moves === 'boolean' ? { ...m, def: { ...def, moves: same.moves } } : m;
+  });
+}
+
 export async function reloadMods(): Promise<void> {
   const [installed, catalog] = await Promise.all([api.listMods(), api.listModCatalog()]);
-  const state = { installed: installed.map(parse), catalog: catalog.map(parse) };
+  const parsed = catalog.map(parse);
+  const state = { installed: withCatalogMoves(installed.map(parse), parsed), catalog: parsed };
   useMods.setState(state);
   setFxSource(
     'mod',

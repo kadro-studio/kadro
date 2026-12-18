@@ -1,13 +1,12 @@
 // Dynamic editing: speed ramps, camera moves, effects on the beat and zoom cuts.
-// Pure functions that work out pieces or keyframes; the store applies them as
+// Pure functions that work out curves or keyframes; the store applies them as
 // one undo step.
-import { clamp, snapToFrame } from './time';
-import type { AnimProp, Keyframe } from './types';
+import { cutCurve } from './speed';
+import { clamp } from './time';
+import type { AnimProp, Keyframe, SpeedPoint } from './types';
 
 // ---------------------------------------------------------------------------
-// Speed ramps (CapCut's "curve speed"): the clip becomes short pieces whose
-// speeds follow a curve, so preview, export, sound and linked clips all keep
-// working as with any clip.
+// Speed ramps (CapCut's "curve speed"): shapes for a clip's speed curve.
 
 export const RAMP_PRESETS = ['montage', 'hero', 'bullet', 'jumpCut', 'flashIn', 'flashOut', 'slowDown', 'speedUp'] as const;
 export type RampPreset = (typeof RAMP_PRESETS)[number];
@@ -35,47 +34,70 @@ export function rampSpeedAt(preset: RampPreset, v: number, strength = 1): number
   return clamp(Math.exp(l * strength), 0.1, 16);
 }
 
-export interface RampPiece {
-  /** Offset from the clip's start and length on the timeline, seconds. */
-  start: number;
-  duration: number;
-  /** Source offset and playback speed. */
-  in: number;
-  speed: number;
+/** A ramp as speed-curve points: the speeds themselves (1 = normal), spread evenly along the clip. */
+export function rampPoints(preset: RampPreset, strength = 1): SpeedPoint[] {
+  const pts = RAMPS[preset];
+  return pts.map((v, i) => ({ x: i / (pts.length - 1), v: clamp(Math.exp(Math.log(v) * strength), 0.1, 16) }));
+}
+
+// ---------------------------------------------------------------------------
+// Velocity on the beat: a speed curve whose bursts land on the music's beats.
+
+export const VELOCITY_STYLES = ['hit', 'burst', 'rampUp'] as const;
+export type VelocityStyle = (typeof VELOCITY_STYLES)[number];
+
+/** One beat-to-beat stretch of a velocity shape: points as [part of the stretch 0..1, speed], fast = 1, slow = 0. */
+const VELOCITY_SHAPES: Record<VelocityStyle, [number, number][]> = {
+  // Fast on the beat, slow in between: the classic.
+  hit: [
+    [0, 1],
+    [0.28, 0],
+    [0.72, 0],
+    [1, 1],
+  ],
+  // A jump to fast right on the beat that eases down to slow.
+  burst: [
+    [0, 1],
+    [0.45, 0],
+    [1, 0],
+  ],
+  // Slow after the beat, accelerating into the next one.
+  rampUp: [
+    [0, 0],
+    [0.5, 0],
+    [1, 1],
+  ],
+};
+
+/** The shape of one stretch, for the small pictures of the styles. */
+export function velocityShape(style: VelocityStyle): [number, number][] {
+  return VELOCITY_SHAPES[style];
 }
 
 /**
- * Pieces of a ramp playing `sourceLen` seconds of source from `sourceIn`.
- * Pieces are about a quarter of a second long, so the steps between speeds
- * read as a curve.
+ * A speed curve (relative, mean 1) for a clip `duration` seconds long whose
+ * bursts land on `beats` (clip-local seconds; beats just outside the clip help
+ * shape its edges). `ratio` is the fastest speed over the slowest. Returns
+ * undefined when no beat falls inside the clip.
  */
-export function rampPieces(preset: RampPreset, strength: number, sourceIn: number, sourceLen: number, fps: number): RampPiece[] {
-  const N = 240;
-  const cum = new Float64Array(N + 1);
-  for (let i = 0; i < N; i++) cum[i + 1] = cum[i] + rampSpeedAt(preset, (i + 0.5) / N, strength);
-  const mean = cum[N] / N;
-  const total = Math.max(2 / fps, snapToFrame(sourceLen / mean, fps));
-  // Source used up to a fraction of the result: the integral of the speed.
-  const sourceAt = (v: number) => {
-    const x = clamp(v, 0, 1) * N;
-    const i = Math.min(N - 1, Math.floor(x));
-    return ((cum[i] + (cum[i + 1] - cum[i]) * (x - i)) / cum[N]) * sourceLen;
-  };
-  const count = clamp(Math.round(total / 0.25), 4, 16);
-  const bounds: number[] = [];
-  for (let k = 0; k <= count; k++) {
-    const b = k === count ? total : snapToFrame((total * k) / count, fps);
-    if (bounds.length === 0 || b - bounds[bounds.length - 1] >= 1 / fps - 1e-6) bounds.push(b);
+export function velocityCurve(style: VelocityStyle, beats: number[], duration: number, ratio: number): SpeedPoint[] | undefined {
+  const inside = beats.filter((b) => b > 1e-3 && b < duration - 1e-3);
+  if (inside.length === 0 || !(duration > 0)) return undefined;
+  const sorted = [...beats].sort((a, b) => a - b);
+  // A beat before the clip and one after it, so the first and last stretches have both ends.
+  const gap = sorted.length > 1 ? (sorted[sorted.length - 1] - sorted[0]) / (sorted.length - 1) : Math.max(0.2, duration / 2);
+  while (sorted[0] > 0) sorted.unshift(sorted[0] - gap);
+  while (sorted[sorted.length - 1] < duration) sorted.push(sorted[sorted.length - 1] + gap);
+  const fast = Math.sqrt(Math.max(1, ratio));
+  const slow = 1 / fast;
+  const shape = VELOCITY_SHAPES[style];
+  const pts: SpeedPoint[] = [];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const len = sorted[i + 1] - a;
+    for (const [u, f] of shape) pts.push({ x: (a + u * len) / duration, v: f ? fast : slow });
   }
-  if (bounds[bounds.length - 1] < total - 1e-6) bounds[bounds.length - 1] = total;
-  const pieces: RampPiece[] = [];
-  for (let k = 0; k < bounds.length - 1; k++) {
-    const s0 = sourceAt(bounds[k] / total);
-    const s1 = sourceAt(bounds[k + 1] / total);
-    const duration = bounds[k + 1] - bounds[k];
-    pieces.push({ start: bounds[k], duration, in: sourceIn + s0, speed: clamp((s1 - s0) / duration, 0.1, 16) });
-  }
-  return pieces;
+  return cutCurve(pts, 0, 1).points;
 }
 
 // ---------------------------------------------------------------------------

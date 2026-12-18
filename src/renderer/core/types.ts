@@ -161,6 +161,17 @@ export interface ClipAnim {
   duration: number;
 }
 
+/** An animation that repeats for as long as the clip is shown (pulse, wobble, float…). */
+export interface ClipLoop {
+  type: string;
+  /** Seconds per cycle; ignored while it follows the beat. */
+  duration: number;
+  /** 1 = as designed; up to 3 for a stronger move. */
+  amount?: number;
+  /** One cycle per beat of the music instead of a fixed length. */
+  beat?: boolean;
+}
+
 export interface ClipTransition {
   type: string;
   duration: number;
@@ -205,6 +216,22 @@ export interface AudioFx {
   compressor: boolean;
 }
 
+/**
+ * How an effect that reacts to the beat counts its hits. Beats come from the
+ * music on the timeline (see MediaAsset.beats) or from the project's markers.
+ */
+export interface EffectBeat {
+  /** Which beats count, repeating: [1] every beat, [1, 0] every second one, [1, 0, 0, 0] one a bar. */
+  pattern?: number[];
+  /** Hits on the project's markers instead of the music's beats. */
+  markers?: boolean;
+  /**
+   * The music file (media id) whose beats count; missing: all music. Ignored while
+   * no clip of it carries sound on the timeline. Never set together with markers.
+   */
+  media?: string;
+}
+
 /** A shader effect instance in a clip's effect stack. */
 export interface ClipEffect {
   /** Instance id (a clip can use the same effect twice). */
@@ -213,6 +240,8 @@ export interface ClipEffect {
   type: string;
   enabled: boolean;
   params: Record<string, number>;
+  /** Only for effects whose shader uses the beat. */
+  beat?: EffectBeat;
 }
 
 /** Effect/transition/generator definition embedded in a project (keeps mod-based projects portable). */
@@ -229,6 +258,8 @@ export interface EmbeddedFx {
   blend?: string;
   colors?: [string, string];
   category?: 'overlay' | 'background';
+  /** Effects: moves the picture, so it is blurred by the clip's motion blur (see FxDef.moves). */
+  moves?: boolean;
 }
 
 export type TextAlign = 'left' | 'center' | 'right';
@@ -262,6 +293,16 @@ export interface TextStyle {
   gradientAngle?: number;
 }
 
+/**
+ * A point of a speed curve. x runs 0..1 along the clip as it lies on the
+ * timeline; v is the speed there relative to the clip's own `speed`, which stays
+ * the mean. Between points the speed changes evenly on a log scale.
+ */
+export interface SpeedPoint {
+  x: number;
+  v: number;
+}
+
 export interface Clip {
   id: string;
   type: ClipType;
@@ -273,7 +314,17 @@ export interface Clip {
   mediaId: string | null;
   /** Source offset, seconds. */
   in: number;
+  /** Playback speed; with a speed curve, its mean over the clip (so duration × speed is always the source used). */
   speed: number;
+  /** Speed that changes along the clip (video and sound). Missing for a constant speed. */
+  speedCurve?: SpeedPoint[];
+  /**
+   * Smooth slow motion: the clip plays a copy with this many frames per original
+   * frame, so its speed and curve are this many times the speed the viewer sees.
+   * Only display, speed input and templates read it; no time mapping does.
+   * Missing for every other clip.
+   */
+  smoothFactor?: number;
 
   transform: Transform;
   crop: Crop;
@@ -289,6 +340,13 @@ export interface Clip {
   hsl: HslAdjust | null;
   animIn: ClipAnim;
   animOut: ClipAnim;
+  /** Repeating animation between the in and out ones. */
+  animLoop?: ClipLoop;
+  /**
+   * Motion blur: how long the shutter stays open, as a part of a frame (0.5 is
+   * the film look, 1 a full frame). Missing or 0: off.
+   */
+  motionBlur?: number;
   /** Transition from the previous clip on the same track into this one. */
   transition: ClipTransition;
   keyframes: Partial<Record<AnimProp, Keyframe[]>>;
@@ -349,6 +407,20 @@ export interface ProjectSettings {
   background: string;
 }
 
+/** Beats of a piece of music, found by analysis and kept with the project so exports repeat exactly. */
+export interface BeatGrid {
+  bpm: number;
+  /** Beat times in seconds from the start of the file, ascending. */
+  times: number[];
+  /**
+   * Found on its own (not asked for with "Find the beat", not corrected by hand) in a sound
+   * whose rhythm is not steady: a voice-over, a sound effect, ambience, or music the analysis
+   * doubts. Its beats count for all the music only while no other sound on the timeline has a
+   * steady grid (rhythm.ts); an effect pinned to the file follows them anyway. Absent: steady.
+   */
+  weak?: true;
+}
+
 export interface MediaAsset {
   id: string;
   name: string;
@@ -369,6 +441,29 @@ export interface MediaAsset {
   credit?: MediaCredit;
   /** Template slot: path is empty until the user picks a file; kept after filling so it can be replaced. */
   slot?: TemplateSlot;
+  /** Beat grid of music: clips of this file show its beats, snap to them and drive effects on the beat. */
+  beats?: BeatGrid;
+  /**
+   * The user removed the beat grid: nothing finds it again on its own, only Find the beat
+   * (or undo). Tools that need the beat for one run (Beat markers, moves on the beat, auto
+   * montage) analyse the file for that run and keep nothing. Never set together with beats.
+   */
+  beatsOff?: true;
+  /** A smooth slow-motion copy (Clip.smoothFactor): where its frames come from. */
+  smoothOf?: SmoothSource;
+}
+
+/**
+ * The source of a smooth slow-motion copy: moment t of the copy shows moment `from + t / k` of media
+ * `media`. A copy made from a copy points at the first one's source, so one step leads back to the
+ * footage the user put in (templates map the copy's clips onto that file's slot this way).
+ */
+export interface SmoothSource {
+  media: string;
+  /** Seconds into `media` where the copy starts (>= 0). */
+  from: number;
+  /** Frames of the copy per frame of `media` (> 1). */
+  k: number;
 }
 
 export interface TemplateSlot {
@@ -416,6 +511,12 @@ export interface MediaRuntime {
   progress: number;
   error: string | null;
   hasWaveform: boolean;
+  /**
+   * The beat search could not read this file (session only): what ffmpeg or the system said
+   * (the interface shows a short reason made from it: store/beats.ts readReason), and until when
+   * the background search leaves it alone.
+   */
+  beatError?: { path: string; reason: string; retryAt: number; wait: number } | null;
 }
 
 /** File the live preview should play for a media asset. */

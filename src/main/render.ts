@@ -5,9 +5,15 @@
 //    stdin, mixes the audio plan with filters and writes the output file.
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ffmpegPath, hwEncoders, tailLog } from './ffmpeg';
+import { localInput } from './paths';
+import { LATE_SOUND, renderWarped, segmentEnds, soundLead, soundSeek, usableWarp } from './timewarp';
 import {
   AUDIO_FX,
+  eqGain,
+  fadeCurveOf,
   FFMPEG_FADE,
   frameBytes,
   type AudioSegment,
@@ -16,10 +22,79 @@ import {
   type ExportSpec,
   type HwEncoder,
   type MatteSpec,
+  type WarpSegment,
 } from '../shared/api';
 
 let nextId = 1;
 const newId = (prefix: string) => `${prefix}${nextId++}`;
+
+type TempExt = '.wav' | '.txt';
+/** tempFile names; the first number is the process that made the file. */
+const TEMP_NAME = /^kadro-([1-9]\d*)-[0-9a-z]+-\d+\.(?:wav|txt)$/;
+/** This process's temp files not removed yet, including sound still being laid out (no job owns it yet). */
+const liveTemps = new Set<string>();
+
+/** A file name in the system's temp folder for something an export needs while it runs. */
+function tempFile(ext: TempExt): string {
+  const f = path.join(os.tmpdir(), `kadro-${process.pid}-${Date.now().toString(36)}-${nextId++}${ext}`);
+  liveTemps.add(f);
+  return f;
+}
+
+function removeFiles(files: string[]): void {
+  for (const f of files) {
+    try {
+      fs.unlinkSync(f);
+      liveTemps.delete(f);
+    } catch (e) {
+      // Already gone. Any other error (EBUSY: an ffmpeg still holds the file) keeps it listed
+      // for killAll and the start-up sweep.
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') liveTemps.delete(f);
+    }
+  }
+}
+
+/** Whether the process `pid` runs (EPERM: it does, but belongs to someone else). */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Removes temp files that Kadro processes left behind: quit or killed during an
+ * export, crashed, power lost. A file of a process that still runs (another
+ * window, a test instance) is kept unless it is more than a day old. Never
+ * throws; reads only names that tempFile writes.
+ */
+export async function sweepTemps(): Promise<void> {
+  const dir = os.tmpdir();
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const m = TEMP_NAME.exec(name);
+    if (!m) continue;
+    const file = path.join(dir, name);
+    if (liveTemps.has(file)) continue;
+    try {
+      const st = await fs.promises.lstat(file);
+      if (!st.isFile()) continue;
+      if (processAlive(Number(m[1])) && Date.now() - st.mtimeMs <= DAY_MS) continue;
+      await fs.promises.unlink(file);
+    } catch {
+      // gone meanwhile, or still in use
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Decoders
@@ -85,49 +160,138 @@ class FrameReader {
 interface Decoder {
   proc: ChildProcess;
   reader: FrameReader;
+  /** Frames handed out so far. */
+  frames: number;
+  /** The end of ffmpeg's log, and its exit code once it is done (null: stopped by a signal). */
+  stderr: string;
+  exited: Promise<number | null>;
 }
 
 const decoders = new Map<string, Decoder>();
 
+/**
+ * setpts expression for a speed curve: the timeline second at which the frame
+ * `T - STARTT` seconds into the source is shown. Each segment's speed changes
+ * evenly on a log scale, so its source position is an exponential of time and
+ * the time is a logarithm of the source position.
+ */
+export function warpExpr(segments: WarpSegment[]): string {
+  const n = (x: number) => (Math.abs(x) < 1e-9 ? '0' : x.toFixed(9));
+  const src = '(T-STARTT)';
+  const one = (g: WarpSegment): string => {
+    const k = Math.log(g.v1 / g.v0);
+    const rel = `(${src}-${n(g.s)})`;
+    if (Math.abs(k) < 1e-6) return `${n(g.t)}+${rel}/${n(g.v0)}`;
+    return `${n(g.t)}+${n(g.d / k)}*log(1+${rel}*${n(k / (g.v0 * g.d))})`;
+  };
+  const ends = segmentEnds(segments);
+  const last = segments.length - 1;
+  // Past the last segment the final speed continues.
+  const tail = `${n(segments[last].t + segments[last].d)}+(${src}-${n(ends[last])})/${n(segments[last].v1)}`;
+  // Piece i (the tail is piece `segments.length`) covers the source up to ends[i]. ffmpeg parses
+  // expressions at most about a hundred levels deep, so the choice is a balanced tree, not a chain.
+  const pick = (lo: number, hi: number): string => {
+    if (lo === hi) return lo > last ? tail : one(segments[lo]);
+    const mid = (lo + hi) >> 1;
+    return `if(lt(${src},${n(ends[mid])}),${pick(lo, mid)},${pick(mid + 1, hi)})`;
+  };
+  return `(${pick(0, segments.length)})/TB`;
+}
+
 /** Hardware-accelerated decoding ('auto' falls back to software when unsupported). */
 const DECODE_HWACCEL = process.env.VR_DECODE_HWACCEL ?? 'none';
 
+/**
+ * A frame rate that is written into filter text: a positive number (numeric
+ * text is read as its number, as JS arithmetic did before). Anything else
+ * throws, so a value from a project file can never add filters.
+ */
+function frameRate(v: unknown): number {
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+  if (!Number.isFinite(n) || n <= 0) throw new Error('Invalid frame rate');
+  return n;
+}
+
 export function decoderOpen(spec: DecoderSpec): string {
+  // Checked before any file is written or ffmpeg is started.
+  const fps = frameRate(spec.fps);
+  localInput(spec.path);
   const w = Math.max(2, Math.round(spec.width / 2) * 2);
   const h = Math.max(2, Math.round(spec.height / 2) * 2);
   const speed = spec.speed > 0 ? spec.speed : 1;
   // Frames stay in YUV (source colour matrix, limited range): a third of the
   // RGBA size, and the GPU converts them during compositing.
-  const format = spec.format ?? 'yuv420p';
+  const format = spec.format === 'yuva420p' || spec.format === 'rgba' ? spec.format : 'yuv420p';
+  const usable = usableWarp(spec.warp);
   const vf = [
-    `setpts=(PTS-STARTPTS)/${speed.toFixed(6)}`,
-    `fps=${spec.fps}`,
+    usable.length ? `setpts='${warpExpr(usable)}'` : `setpts=(PTS-STARTPTS)/${speed.toFixed(6)}`,
+    `fps=${fps}`,
     format === 'rgba' ? `scale=${w}:${h}:flags=bicubic` : `scale=${w}:${h}:flags=bicubic:out_range=tv`,
     `format=${format}`,
   ].join(',');
   const args = ['-hide_banner', '-loglevel', 'error'];
   if (DECODE_HWACCEL !== 'none' && format !== 'yuva420p') args.push('-hwaccel', DECODE_HWACCEL);
-  // ffmpeg's native VP9 decoder drops the alpha plane; libvpx keeps it.
-  if (format === 'yuva420p') args.push('-c:v', 'libvpx-vp9');
+  // ffmpeg's own VP9 and VP8 decoders drop the alpha plane; libvpx keeps it. Every other codec
+  // with alpha (GIF, PNG, ProRes 4444, QuickTime Animation) keeps it with ffmpeg's own decoder,
+  // and libvpx cannot read them at all. Without a codec (its probe failed) a WebM is taken for
+  // VP9, as every transparent source was before: background-removal copies are VP9 WebM.
+  const codec = spec.codec ?? (/\.webm$/i.test(spec.path) ? 'vp9' : undefined);
+  if (format === 'yuva420p' && codec === 'vp9') args.push('-c:v', 'libvpx-vp9');
+  else if (format === 'yuva420p' && codec === 'vp8') args.push('-c:v', 'libvpx');
+  // A long speed curve makes a long filter: it goes in a file, as a command line may hold only 32 000 characters.
+  const script = usable.length ? tempFile('.txt') : null;
+  if (script) fs.writeFileSync(script, vf);
   args.push(
     '-ss', Math.max(0, spec.sourceIn).toFixed(6),
     '-i', spec.path,
     '-an', '-sn',
-    '-vf', vf,
-    '-t', (spec.duration + 2 / spec.fps).toFixed(6),
+    ...(script ? ['-filter_script:v', script] : ['-vf', vf]),
+    '-t', (spec.duration + 2 / fps).toFixed(6),
     '-f', 'rawvideo', '-pix_fmt', format, 'pipe:1',
   );
   const proc = spawn(ffmpegPath(), args, { windowsHide: true });
-  proc.stderr?.resume();
+  if (script) proc.on('close', () => removeFiles([script]));
+  const dec: Decoder = {
+    proc,
+    reader: new FrameReader(proc, frameBytes(w, h, format)),
+    frames: 0,
+    stderr: '',
+    exited: new Promise((resolve) => {
+      proc.on('close', (code) => resolve(code));
+      proc.on('error', (e) => {
+        dec.stderr += `\n${e.message}`;
+        resolve(-1);
+      });
+    }),
+  };
+  proc.stderr?.on('data', (c: Buffer) => {
+    dec.stderr = (dec.stderr + c.toString()).slice(-8000);
+  });
   const id = newId('dec');
-  decoders.set(id, { proc, reader: new FrameReader(proc, frameBytes(w, h, format)) });
+  decoders.set(id, dec);
   return id;
 }
 
+/**
+ * The next frame, or null once the decoder has no more (its range is over or lies past the end of
+ * the file: the layer shows nothing more, as before). A decoder that stopped with an error before
+ * its first frame (a codec ffmpeg cannot read, a damaged file) rejects with ffmpeg's message
+ * instead, so the export fails rather than leave the layer out without a word.
+ */
 export async function decoderRead(id: string): Promise<Buffer | null> {
   const d = decoders.get(id);
   if (!d) return null;
-  return d.reader.read();
+  const frame = await d.reader.read();
+  if (frame) {
+    d.frames++;
+    return frame;
+  }
+  if (d.frames === 0) {
+    const code = await d.exited;
+    // Closed meanwhile (decoderClose, killAll): stopped on purpose, nothing to report.
+    if (decoders.get(id) === d && code !== 0 && code !== null) throw new Error(tailLog(d.stderr) || `ffmpeg exited with code ${code}`);
+  }
+  return null;
 }
 
 export function decoderClose(id: string): void {
@@ -148,9 +312,43 @@ interface Job {
   stderr: string;
   exited: Promise<number | null>;
   failed: boolean;
+  /** The file at the output's path before the job's ffmpeg started (fileState), or null. */
+  before: FileState | null;
+}
+
+interface FileState {
+  size: number;
+  mtimeMs: number;
+}
+
+/** Size and time of the file at `file`, or null when there is none. */
+function fileState(file: string): FileState | null {
+  try {
+    const s = fs.statSync(file);
+    return s.isFile() ? { size: s.size, mtimeMs: s.mtimeMs } : null;
+  } catch {
+    return null;
+  }
 }
 
 const jobs = new Map<string, Job>();
+/**
+ * exportStart calls still laying out sound, by the export's cancel key (ExportSpec.cancelKey, or
+ * a name of its own): exportCancel(key) stops one, killAll stops them all.
+ */
+const layouts = new Map<string, AbortController>();
+
+/** A sound segment as the mix reads it. */
+type MixSegment = AudioSegment & {
+  /**
+   * The file's sound starts after `sourceIn` (soundLead): the gap up to it stays silent, padded
+   * from the seek point, where it would otherwise move to the segment's start.
+   */
+  late?: boolean;
+};
+
+/** A segment's place in the export, in whole milliseconds, as adelay takes it. */
+const delayMs = (seg: AudioSegment) => Math.max(0, Math.round(seg.start * 1000));
 
 function atempoChain(speed: number): string[] {
   const parts: string[] = [];
@@ -184,10 +382,14 @@ function volumeExpr(keys: { t: number; v: number }[], scale: number): string {
 /** EQ and compressor matching the preview's Web Audio nodes (RBJ shelves with S=1). */
 function audioFxFilters(seg: AudioSegment): string[] {
   const f: string[] = [];
-  const eq = seg.eq;
-  if (eq?.low) f.push(`bass=g=${eq.low}:f=${AUDIO_FX.lowFreq}:t=s:w=1`);
-  if (eq?.mid) f.push(`equalizer=f=${AUDIO_FX.midFreq}:t=q:w=${AUDIO_FX.midQ}:g=${eq.mid}`);
-  if (eq?.high) f.push(`treble=g=${eq.high}:f=${AUDIO_FX.highFreq}:t=s:w=1`);
+  // Only numbers reach the filter text, printed the way JS prints them (as before:
+  // a typed 3.333 dB stays 3.333), so nothing but [0-9.e+-] is ever written.
+  const low = eqGain(seg.eq?.low);
+  const mid = eqGain(seg.eq?.mid);
+  const high = eqGain(seg.eq?.high);
+  if (low) f.push(`bass=g=${low}:f=${AUDIO_FX.lowFreq}:t=s:w=1`);
+  if (mid) f.push(`equalizer=f=${AUDIO_FX.midFreq}:t=q:w=${AUDIO_FX.midQ}:g=${mid}`);
+  if (high) f.push(`treble=g=${high}:f=${AUDIO_FX.highFreq}:t=s:w=1`);
   if (seg.compressor) {
     const threshold = Math.pow(10, AUDIO_FX.compThresholdDb / 20);
     f.push(
@@ -199,23 +401,26 @@ function audioFxFilters(seg: AudioSegment): string[] {
 }
 
 /** Inputs and a filter graph that mixes all audio segments into [aout]. */
-function audioGraph(segments: AudioSegment[], firstInput: number, total: number) {
+export function audioGraph(segments: MixSegment[], firstInput: number, total: number) {
   const inputs: string[] = [];
   const chains: string[] = [];
   const labels: string[] = [];
   segments.forEach((seg, i) => {
     const idx = firstInput + i;
-    inputs.push('-ss', seg.sourceIn.toFixed(6), '-t', seg.sourceDuration.toFixed(6), '-i', seg.path);
-    const f = ['aresample=48000', 'aformat=sample_fmts=fltp:channel_layouts=stereo', ...atempoChain(seg.speed), 'asetpts=PTS-STARTPTS'];
+    inputs.push(...soundSeek(seg.path, seg.sourceIn), '-t', seg.sourceDuration.toFixed(6), '-i', seg.path);
+    // Sound that starts later in the file than the segment keeps its place: aresample fills the
+    // gap from the seek point with silence (first_pts) before asetpts sets the start to 0.
+    const f = [seg.late ? 'aresample=48000:async=1:first_pts=0' : 'aresample=48000', 'aformat=sample_fmts=fltp:channel_layouts=stereo', ...atempoChain(seg.speed), 'asetpts=PTS-STARTPTS'];
     f.push(...audioFxFilters(seg));
     if (seg.volumeKeys?.length) f.push(`volume='${volumeExpr(seg.volumeKeys, seg.volume)}':eval=frame`);
     else if (Math.abs(seg.volume - 1) > 1e-4) f.push(`volume=${seg.volume.toFixed(4)}`);
-    if (seg.fadeIn > 0) f.push(`afade=t=in:st=0:d=${seg.fadeIn.toFixed(4)}:curve=${FFMPEG_FADE[seg.fadeInCurve ?? 'linear']}`);
+    // An unknown shape name plays as linear, as in the preview (fadeShape).
+    if (seg.fadeIn > 0) f.push(`afade=t=in:st=0:d=${seg.fadeIn.toFixed(4)}:curve=${FFMPEG_FADE[fadeCurveOf(seg.fadeInCurve) ?? 'linear']}`);
     if (seg.fadeOut > 0) {
-      f.push(`afade=t=out:st=${Math.max(0, seg.duration - seg.fadeOut).toFixed(4)}:d=${seg.fadeOut.toFixed(4)}:curve=${FFMPEG_FADE[seg.fadeOutCurve ?? 'linear']}`);
+      f.push(`afade=t=out:st=${Math.max(0, seg.duration - seg.fadeOut).toFixed(4)}:d=${seg.fadeOut.toFixed(4)}:curve=${FFMPEG_FADE[fadeCurveOf(seg.fadeOutCurve) ?? 'linear']}`);
     }
     f.push(`atrim=0:${seg.duration.toFixed(6)}`);
-    const delay = Math.max(0, Math.round(seg.start * 1000));
+    const delay = delayMs(seg);
     if (delay > 0) f.push(`adelay=${delay}:all=1`);
     chains.push(`[${idx}:a]${f.join(',')}[a${i}]`);
     labels.push(`[a${i}]`);
@@ -224,9 +429,33 @@ function audioGraph(segments: AudioSegment[], firstInput: number, total: number)
     inputs.push('-f', 'lavfi', '-t', total.toFixed(6), '-i', 'anullsrc=r=48000:cl=stereo');
     chains.push(`[${firstInput}:a]apad[aout]`);
   } else if (segments.length === 1) {
-    chains.push(`${labels[0]}apad[aout]`);
+    if (delayMs(segments[0]) > 0) {
+      // adelay pads before the clip's first sound reaches it (MP4, MKV and WebM sources, a slowed
+      // clip) and gives that padding no timestamps: none, then counted on from none. Only its first
+      // frame (2048 samples) reached the AAC and MP3 encoders: the rest became a gap in the MP4's
+      // timestamps, or was lost in an MP3, so anything that reads the samples in order (players,
+      // Kadro's own import) heard the clip that much early, and the sound track ended before the
+      // picture (AC2-media#1). With no sound at all in the clip's range (the file's sound ends
+      // earlier or starts later, the file is shorter), apad carried on from those for ever, and an
+      // MP4/HEVC export never ended. Every frame without a usable timestamp (the padding, and apad's
+      // frames after it when no sound came) gets its sample count, which is where it is in the
+      // sound; every frame that has one keeps it. So WAV and MOV exports stay the same to the byte,
+      // WebM's sound too, and so does any export whose padding had timestamps or was one frame.
+      // Rounded: asetpts keeps only the whole part, and N/SR/TB in floating point comes out just
+      // under N for some N (from a lead of 128.128 s on), a timestamp one sample back.
+      chains.push(`${labels[0]}apad,asetpts='if(gte(PTS,0),PTS,round(N/SR/TB))'[aout]`);
+    } else {
+      chains.push(`${labels[0]}apad[aout]`);
+    }
   } else {
-    chains.push(`${labels.join('')}amix=inputs=${labels.length}:normalize=0:dropout_transition=0,apad[aout]`);
+    // amix takes the timing of its output from its first input and waits for it: a first clip
+    // with no sound in its range (its track ended earlier or starts later, the file is shorter)
+    // gave none, and the encoder stopped reading frames. Silence for the whole export goes first
+    // instead (after the clips' inputs, so theirs keep their numbers); with normalize=0 it adds
+    // only zeros, so the mix is the same.
+    const base = firstInput + segments.length;
+    inputs.push('-f', 'lavfi', '-t', total.toFixed(6), '-i', 'anullsrc=r=48000:cl=stereo');
+    chains.push(`[${base}:a]${labels.join('')}amix=inputs=${labels.length + 1}:normalize=0:dropout_transition=0,apad[aout]`);
   }
   return { inputs, filter: chains.join(';') };
 }
@@ -355,9 +584,76 @@ function buildArgs(spec: ExportSpec, hwAvailable: HwEncoder[]): { args: string[]
   return { args, encoder };
 }
 
+/** soundLead of each of `files`, probed four at a time. */
+async function soundLeads(files: string[]): Promise<Map<string, number>> {
+  const todo = [...new Set(files)];
+  const leads = new Map<string, number>();
+  const next = async (): Promise<void> => {
+    for (let f = todo.shift(); f !== undefined; f = todo.shift()) leads.set(f, await soundLead(f));
+  };
+  await Promise.all([next(), next(), next(), next()]);
+  return leads;
+}
+
+/**
+ * The message exportStart rejects with when the output's path is a folder. ffmpeg cannot write
+ * there either, but on Windows it says only "Permission denied", which would be told as no right
+ * to write; renderer/core/readProblem.ts writeProblemOf tells it as a name to change.
+ */
+const OUTPUT_IS_FOLDER = 'KADRO_OUTPUT_IS_FOLDER';
+
+/** True when `file` is a folder (a path field can name one). */
+function isFolder(file: string): boolean {
+  try {
+    return fs.statSync(file).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export async function exportStart(spec: ExportSpec): Promise<string> {
-  const { args, encoder } = buildArgs(spec, await hwEncoders());
-  return startJob(args, spec.outPath, encoder);
+  // Every file the sound is read from, checked before anything is laid out or started (a GIF has no sound).
+  if (spec.format !== 'gif') for (const seg of spec.audio) localInput(seg.path);
+  // So is the output: a folder of that name, said before any sound is laid out.
+  if (isFolder(spec.outPath)) throw new Error(OUTPUT_IS_FOLDER);
+  // The sound of each clip on a speed curve is laid out first, into a file of its own.
+  const temps: string[] = [];
+  const abort = new AbortController();
+  // Under the page's key, exportCancel reaches the layout before there is a job id.
+  const key = typeof spec.cancelKey === 'string' && spec.cancelKey ? spec.cancelKey : newId('layout');
+  layouts.set(key, abort);
+  try {
+    // Where the sound of each file read without a curve starts (a GIF reads no sound).
+    const plain = spec.format === 'gif' ? [] : spec.audio.filter((seg) => usableWarp(seg.warp).length === 0).map((seg) => seg.path);
+    const leads = await soundLeads(plain);
+    if (abort.signal.aborted) throw new Error('cancelled');
+    const audio: MixSegment[] = [];
+    for (const seg of spec.audio) {
+      const warp = spec.format === 'gif' ? [] : usableWarp(seg.warp);
+      if (warp.length === 0) {
+        audio.push({ ...seg, late: (leads.get(seg.path) ?? 0) - seg.sourceIn > LATE_SOUND });
+        continue;
+      }
+      const file = tempFile('.wav');
+      temps.push(file);
+      const heard = await renderWarped({ path: seg.path, sourceIn: seg.sourceIn, warp, from: seg.warpFrom ?? 0, duration: seg.duration }, file, abort.signal);
+      if (abort.signal.aborted) throw new Error('cancelled');
+      // No sound in that stretch of the file: nothing to mix (the mix is padded with silence), as for the clip without a curve.
+      if (!heard) continue;
+      const { warp: _warp, warpFrom: _from, ...plain } = seg;
+      audio.push({ ...plain, path: file, sourceIn: 0, sourceDuration: seg.duration, speed: 1, late: false });
+    }
+    const hw = await hwEncoders();
+    if (abort.signal.aborted) throw new Error('cancelled');
+    const { args, encoder } = buildArgs({ ...spec, audio }, hw);
+    return startJob(args, spec.outPath, encoder, temps);
+  } catch (e) {
+    removeFiles(temps);
+    // Stopped by exportCancel or killAll (the page or the process is going away): that is the reason, whatever broke on the way.
+    throw abort.signal.aborted ? new Error('cancelled') : e;
+  } finally {
+    if (layouts.get(key) === abort) layouts.delete(key);
+  }
 }
 
 /**
@@ -365,12 +661,15 @@ export async function exportStart(spec: ExportSpec): Promise<string> {
  * the source range keeps its full resolution, the matte is scaled up to it.
  */
 export function matteStart(spec: MatteSpec): string {
+  // Checked before ffmpeg is started: ffmpeg sets up these filters before it opens any input.
+  const fps = frameRate(spec.fps);
+  localInput(spec.source);
   const args = [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-ss', spec.sourceIn.toFixed(6), '-t', spec.duration.toFixed(6), '-i', spec.source,
-    '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${spec.matteWidth}x${spec.matteHeight}`, '-r', String(spec.fps), '-i', 'pipe:0',
+    '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${spec.matteWidth}x${spec.matteHeight}`, '-r', String(fps), '-i', 'pipe:0',
     '-filter_complex',
-    `[0:v]fps=${spec.fps},format=yuv420p[src];[1:v][src]scale2ref=flags=bicubic[m][s];[s][m]alphamerge,format=yuva420p[v]`,
+    `[0:v]fps=${fps},format=yuv420p[src];[1:v][src]scale2ref=flags=bicubic[m][s];[s][m]alphamerge,format=yuva420p[v]`,
     '-map', '[v]',
   ];
   if (spec.withAudio) args.push('-map', '0:a:0?', '-c:a', 'libopus', '-b:a', '160k');
@@ -382,15 +681,20 @@ export function matteStart(spec: MatteSpec): string {
   return startJob(args, spec.outPath, 'libvpx-vp9');
 }
 
-function startJob(args: string[], outPath: string, encoder: string): string {
+function startJob(args: string[], outPath: string, encoder: string, temps: string[] = []): string {
   const spec = { outPath } as ExportSpec;
+  // Taken before ffmpeg can open the file (removeOutput).
+  const before = fileState(outPath);
   const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+  // Files made for this export go when its ffmpeg is done with them (finished, cancelled or failed).
+  if (temps.length) proc.on('close', () => removeFiles(temps));
   const job: Job = {
     proc,
     spec,
     encoder,
     stderr: '',
     failed: false,
+    before,
     exited: new Promise((resolve) => {
       proc.on('close', (code) => resolve(code));
       proc.on('error', (e) => {
@@ -412,11 +716,28 @@ function startJob(args: string[], outPath: string, encoder: string): string {
   return id;
 }
 
+/**
+ * x265 writes its own report to stderr whatever ffmpeg's log level: its settings when it starts and
+ * its statistics when it closes, which comes after ffmpeg's errors. None of it says why an export
+ * failed, and it would push those errors out of the lines kept (engine/exporter.ts reads them).
+ */
+const X265_REPORT = /^(x265 \[(info|warning)\]:|encoded \d+ frames in )/;
+
+/** The last lines of what an encoder job's ffmpeg said, without x265's report. */
+function encoderLog(job: Job): string {
+  return tailLog(job.stderr.split(/\r?\n/).filter((l) => !X265_REPORT.test(l.trim())).join('\n'));
+}
+
 export async function exportFrame(id: string, rgba: Uint8Array): Promise<void> {
   const job = jobs.get(id);
   if (!job) throw new Error('Unknown export job');
   if (job.failed || job.proc.exitCode !== null) {
-    throw new Error(tailLog(job.stderr) || 'Encoder stopped');
+    // An ffmpeg that has ended may not have been heard out yet: its last words say why (a file that
+    // cannot be written), so they are waited for, for a second at most.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([job.exited, new Promise<void>((resolve) => (timer = setTimeout(resolve, 1000)))]);
+    clearTimeout(timer);
+    throw new Error(encoderLog(job) || 'Encoder stopped');
   }
   const stdin = job.proc.stdin!;
   const ok = stdin.write(Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength));
@@ -440,16 +761,23 @@ export async function exportFinish(id: string): Promise<ExportResult> {
   const code = await job.exited;
   jobs.delete(id);
   if (code === 0 && !job.failed) return { ok: true, encoder: job.encoder };
-  return { ok: false, error: tailLog(job.stderr) || `ffmpeg exited with code ${code}` };
+  // ffmpeg failed at the end, where a sound-only export learns of any failure (and an MP4 of a disk
+  // that fills up with its last packets or its index): what it began to write goes, as after a
+  // failure while frames are sent (exportCancel).
+  if (code !== 0) removeOutput(job);
+  return { ok: false, error: encoderLog(job) || `ffmpeg exited with code ${code}` };
 }
 
-export async function exportCancel(id: string): Promise<void> {
-  const job = jobs.get(id);
-  if (!job) return;
-  jobs.delete(id);
-  job.proc.stdin?.destroy();
-  job.proc.kill();
-  await job.exited;
+/**
+ * Removes what the job's ffmpeg wrote at the output's path, once it has ended without finishing the
+ * file. A file that was there before the export and that its ffmpeg never opened is not the
+ * export's: ffmpeg stopped before it got that far (the file is read-only or open in another
+ * program, a sound file is missing, the file is one of the export's own sound files). It stays, as
+ * it was.
+ */
+function removeOutput(job: Job): void {
+  const now = fileState(job.spec.outPath);
+  if (job.before && now && now.size === job.before.size && now.mtimeMs === job.before.mtimeMs) return;
   try {
     fs.unlinkSync(job.spec.outPath);
   } catch {
@@ -457,8 +785,31 @@ export async function exportCancel(id: string): Promise<void> {
   }
 }
 
+/**
+ * Stops the export job `id` and removes its file. `id` may also be the cancel key of an export
+ * still laying out its sound (ExportSpec.cancelKey): that stops, and its exportStart rejects with
+ * 'cancelled'.
+ */
+export async function exportCancel(id: string): Promise<void> {
+  const job = jobs.get(id);
+  if (!job) {
+    layouts.get(id)?.abort();
+    return;
+  }
+  jobs.delete(id);
+  job.proc.stdin?.destroy();
+  job.proc.kill();
+  await job.exited;
+  removeOutput(job);
+}
+
 export function killAll(): void {
+  // Sound still being laid out stops first, so that it starts no encoder.
+  for (const a of layouts.values()) a.abort();
   for (const id of [...decoders.keys()]) decoderClose(id);
   for (const job of jobs.values()) job.proc.kill();
   jobs.clear();
+  // The process may be ending, with no time left to hear its ffmpegs close. A file an
+  // ffmpeg still holds stays listed: its 'close' handler or the next sweep removes it.
+  removeFiles([...liveTemps]);
 }

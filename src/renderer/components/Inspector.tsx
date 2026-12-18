@@ -1,20 +1,21 @@
 import type { Draft } from 'immer';
-import { ANIMATIONS, FILTERS, TRANSITIONS } from '../core/effects';
+import { ANIMATIONS, FILTERS, LOOPS, TRANSITIONS } from '../core/effects';
 import { fillScale, stretchOf } from '../core/geometry';
 import { isAnimated, keyframeAt, propValue, setPropAt, toggleKeyframe, clearKeyframes } from '../core/keyframes';
-import { defaultAdjust, defaultCrop, defaultTransform, defaultWheels, findClip, maxClipDuration, mediaMap, projectDuration } from '../core/project';
+import { defaultAdjust, defaultCrop, defaultTransform, defaultWheels, emptySlot, findClip, maxClipDuration, mediaMap, projectDuration } from '../core/project';
 import { clipHasAudio } from '../core/scene';
 import { formatTimecode } from '../core/time';
 import type { Adjust, AnimProp, BlendMode, Clip, FadeCurve, MediaAsset, Project, ShapeKind, ShapeStyle, TextAlign } from '../core/types';
 import { player } from '../engine/player';
 import { useLang, useT, type I18nKey } from '../i18n';
-import { addEffect, applyTransition, deleteSelection, detachAudio, FADE_CURVES, moveEffect, openDialog, removeEffect, restoreAudio, setFade, speedRecipe } from '../store/actions';
+import { addEffect, applyTransition, deleteSelection, detachAudio, FADE_CURVES, moveEffect, openDialog, removeEffect, restoreAudio, setFade, speedLimitText, speedRecipe } from '../store/actions';
 import { oneGroup, partnersOf } from '../core/links';
 import { fxOfKind, useFx } from '../engine/fx/registry';
-import { fxName } from '../engine/fx/types';
+import { fxName, usesBeat } from '../engine/fx/types';
 import { edit, previewEdit, select, toast, useEditor } from '../store/editor';
 import { setPrefs, usePrefs } from '../store/prefs';
 import { api } from '../api';
+import { AUDIO_FX } from '../../shared/api';
 import { loadLut } from '../engine/lut';
 import { LayoutPicker } from './LayoutPicker';
 import { CurvesSection, HslSection } from './ColorTools';
@@ -23,6 +24,9 @@ import { isVariableFont, textWeight } from '../engine/fonts';
 import { MAX_VOLUME } from '../store/enhance';
 import { saveLookPreset, saveTextPreset } from '../store/presets';
 import { openDynamic, type DynTool } from './DynamicDialog';
+import { BeatSection, EffectBeatField } from './BeatControls';
+import { SpeedCurveEditor } from './SpeedCurve';
+import { hasCurve, smoothOf } from '../core/speed';
 import {
   ColorField,
   ColorWheelField,
@@ -139,6 +143,7 @@ export function Inspector() {
             <SliderField label={t('p.opacity')} value={Math.round(propValue(clip, 'opacity', local) * 100)} min={0} max={100} unit="%" defaultValue={100}
               onChange={(v, f) => set((c) => setPropAt(c, 'opacity', local, v / 100, 0.5 / project.settings.fps), f)}
               keyframe={kfControl(clip, 'opacity', local, project.settings.fps)} />
+            <MotionBlurField clip={clip} set={set} />
           </Section>
         )}
         <FadeSection clip={clip} />
@@ -147,6 +152,7 @@ export function Inspector() {
         {visual && <DynamicSection clip={clip} />}
         {(clip.type === 'video' || clip.type === 'audio') && <SpeedSection clip={clip} m={m} />}
         {clipHasAudio(clip, media) && <AudioSection clip={clip} set={setAll} local={local} fps={project.settings.fps} />}
+        {clipHasAudio(clip, media) && m && !emptySlot(m) && <BeatSection clip={clip} m={m} />}
         {clip.type === 'video' && clip.detached && <LinkedSoundSection clip={clip} project={project} />}
         {visual && clip.type !== 'color' && <EffectsSection clip={clip} set={setAll} />}
         {pro && visual && clip.type !== 'shape' && <WheelsSection clip={clip} set={setAll} />}
@@ -188,7 +194,7 @@ function ProjectInfo({ project }: { project: Project }) {
               {s.width}×{s.height}
             </dd>
             <dt>{t('insp.frameRate')}</dt>
-            <dd>{s.fps} fps</dd>
+            <dd>{t('common.fps', { fps: s.fps })}</dd>
             <dt>{t('insp.duration')}</dt>
             <dd>{formatTimecode(projectDuration(project), s.fps)}</dd>
           </dl>
@@ -335,6 +341,7 @@ function TransformSection({ clip, m, local, project, set }: { clip: Clip; m: Med
         onChange={(v, f) => setProp('rotation', v, f)} keyframe={kfControl(clip, 'rotation', local, fps)} />
       <SliderField label={t('p.opacity')} value={Math.round(prop('opacity') * 100)} min={0} max={100} step={1} unit="%" defaultValue={100}
         onChange={(v, f) => setProp('opacity', v / 100, f)} keyframe={kfControl(clip, 'opacity', local, fps)} />
+      <MotionBlurField clip={clip} set={set} />
       <div className="row">
         <button className="btn small" onClick={() => setProp('scale', 1, true)}>
           {t('p.fit')}
@@ -364,6 +371,37 @@ function TransformSection({ clip, m, local, project, set }: { clip: Clip; m: Med
         </>
       )}
     </Section>
+  );
+}
+
+/** Motion blur of a layer: how long its shutter stays open (0 is off, 50 % the film look). */
+function MotionBlurField({ clip, set }: { clip: Clip; set: Setter }) {
+  const t = useT();
+  const amount = clip.motionBlur ?? 0;
+  return (
+    <>
+      <SliderField
+        label={t('p.motionBlur')}
+        value={Math.round(amount * 100)}
+        min={0}
+        max={200}
+        softMax={100}
+        step={5}
+        unit="%"
+        defaultValue={0}
+        onChange={(v, f) =>
+          set((c) => {
+            if (v > 0) c.motionBlur = v / 100;
+            else delete c.motionBlur;
+          }, f)
+        }
+      />
+      {amount > 0 && (
+        <span className="panel-hint" style={{ margin: 0 }}>
+          {t('p.motionBlurHint')}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -704,6 +742,7 @@ function AnimationSection({ clip, set }: { clip: Clip; set: Setter }) {
   const types = ANIMATIONS.filter((a) => a !== 'typewriter' || clip.type === 'text');
   const options = types.map((a) => ({ value: a as string, label: t(`anim.${a}` as I18nKey) }));
   const maxDur = Math.max(0.1, Math.min(10, clip.duration));
+  const loop = clip.animLoop;
   return (
     <Section id="animation" title={t('sec.animation')}>
       <SelectField label={t('p.animIn')} value={clip.animIn.type} options={options} onChange={(v) => set((c) => void (c.animIn.type = v), true)} />
@@ -715,6 +754,28 @@ function AnimationSection({ clip, set }: { clip: Clip; set: Setter }) {
       {clip.animOut.type !== 'none' && (
         <SliderField label={t('p.duration')} value={clip.animOut.duration} min={0.1} max={maxDur} step={0.1} unit="s"
           onChange={(v, f) => set((c) => void (c.animOut.duration = v), f)} />
+      )}
+      <SelectField
+        label={t('p.animLoop')}
+        value={loop?.type ?? 'none'}
+        options={LOOPS.map((x) => ({ value: x as string, label: t(`loop.${x}` as I18nKey) }))}
+        onChange={(v) =>
+          set((c) => {
+            if (v === 'none') delete c.animLoop;
+            else c.animLoop = { duration: 1, amount: 1, ...(c.animLoop ?? {}), type: v };
+          }, true)
+        }
+      />
+      {loop && loop.type !== 'none' && (
+        <>
+          <ToggleField label={t('p.loopBeat')} value={!!loop.beat} onChange={(v) => set((c) => void (c.animLoop && (c.animLoop.beat = v)), true)} />
+          {!loop.beat && (
+            <SliderField label={t('p.loopLength')} value={loop.duration} min={0.1} max={10} softMax={4} step={0.05} unit="s" defaultValue={1}
+              onChange={(v, f) => set((c) => void (c.animLoop && (c.animLoop.duration = v)), f)} />
+          )}
+          <SliderField label={t('dyn.strength')} value={Math.round((loop.amount ?? 1) * 100)} min={10} max={300} step={5} unit="%" defaultValue={100}
+            onChange={(v, f) => set((c) => void (c.animLoop && (c.animLoop.amount = v / 100)), f)} />
+        </>
       )}
     </Section>
   );
@@ -838,6 +899,20 @@ function EffectsSection({ clip, set }: { clip: Clip; set: Setter }) {
                   }
                 />
               ))}
+            {def && e.enabled && usesBeat(def) && (
+              <EffectBeatField
+                beat={e.beat}
+                clip={clip}
+                onChange={(b) =>
+                  set((c) => {
+                    const x = c.effects.find((q) => q.id === e.id);
+                    if (!x) return;
+                    if (b) x.beat = b;
+                    else delete x.beat;
+                  }, true)
+                }
+              />
+            )}
           </div>
         );
       })}
@@ -849,21 +924,30 @@ const SPEED_PRESETS = [0.25, 0.5, 1, 1.5, 2, 4];
 
 function SpeedSection({ clip, m }: { clip: Clip; m: MediaAsset | undefined }) {
   const t = useT();
+  // Speeds as the viewer sees them: a smoothed clip stores k times that (its copy has k frames per original frame).
+  const k = smoothOf(clip);
+  // A slider drag previews (a speed curve's limits stop it silently). A button, a typed speed or letting the slider
+  // go is one edit, with the message when speed curves stopped it or kept it as it was (speedLimitText). The slider
+  // commits the speed asked for last (SliderField), so a drag held past a curve's limit stays at the limit and says
+  // so once, let go.
   const apply = (v: number, final: boolean) => {
-    const r = speedRecipe(clip.id, v);
-    if (final) edit(r);
-    else previewEdit(r);
+    const r = speedRecipe(clip.id, v * k);
+    if (!final) return previewEdit(r);
+    const why = speedLimitText(clip.id, v * k);
+    edit(r);
+    if (why) toast(why, 'error');
   };
   return (
     <Section id="speed" title={t('sec.speed')}>
       <div className="seg">
         {SPEED_PRESETS.map((s) => (
-          <button key={s} className={Math.abs(clip.speed - s) < 1e-3 ? 'active' : ''} onClick={() => apply(s, true)}>
+          <button key={s} className={Math.abs(clip.speed / k - s) < 1e-3 ? 'active' : ''} onClick={() => apply(s, true)}>
             {s}×
           </button>
         ))}
       </div>
-      <SliderField label={t('p.speed')} value={clip.speed} min={0.1} max={16} softMax={4} step={0.05} unit="×" defaultValue={1} onChange={apply} />
+      <SliderField label={t(hasCurve(clip) ? 'speed.mean' : 'p.speed')} value={Math.round((clip.speed / k) * 1000) / 1000} min={0.1} max={16} softMax={4} step={0.05} unit="×" defaultValue={1} onChange={apply} />
+      <SpeedCurveEditor clip={clip} />
       {Number.isFinite(maxClipDuration(clip, m)) && (
         <span className="panel-hint" style={{ margin: 0 }}>
           {t('p.length')}: {formatTimecode(clip.duration, useEditor.getState().project.settings.fps)}
@@ -877,7 +961,7 @@ function AudioSection({ clip, set, local, fps }: { clip: Clip; set: Setter; loca
   const t = useT();
   const tol = 0.5 / fps;
   const band = (key: 'low' | 'mid' | 'high', label: I18nKey) => (
-    <SliderField key={key} label={t(label)} value={clip.audioFx[key]} min={-12} max={12} step={0.5} unit="dB" defaultValue={0}
+    <SliderField key={key} label={t(label)} value={clip.audioFx[key]} min={-AUDIO_FX.eqMaxDb} max={AUDIO_FX.eqMaxDb} step={0.5} unit="dB" defaultValue={0}
       onChange={(v, f) => set((c) => void (c.audioFx[key] = v), f)} />
   );
   return (

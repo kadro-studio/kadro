@@ -8,15 +8,15 @@ import { player } from '../engine/player';
 import { useT, type I18nKey } from '../i18n';
 import { shortcutLabel } from '../keymap';
 import { addMediaClip, ATTR_GROUPS, pasteAttributes, type AttrGroup } from '../store/actions';
-import { denoiseClip, normalizeLoudness, stabilizeClip } from '../store/enhance';
+import { denoiseClip, normalizeLoudness, smoothSlowMotion, stabilizeClip } from '../store/enhance';
 import { duckUnderVoice, markBeats, removePauses, splitAtScenes } from '../store/tools';
 import { toast, useEditor } from '../store/editor';
-import { importFiles } from '../store/media';
+import { errText, importFiles } from '../store/media';
 import { Icon } from '../ui/Icon';
 import { SelectField, SliderField, ToggleField } from '../ui/controls';
 import { Modal } from './Modal';
 
-export type EnhanceKind = 'stabilize' | 'denoise' | 'loudness' | 'scenes' | 'beats' | 'duck' | 'silence';
+export type EnhanceKind = 'stabilize' | 'slowmo' | 'denoise' | 'loudness' | 'scenes' | 'beats' | 'duck' | 'silence';
 
 const LOUDNESS_TARGETS = [
   { value: '-14', label: 'enh.target14' },
@@ -25,9 +25,11 @@ const LOUDNESS_TARGETS = [
 ] as const;
 
 /** Tools that work on the picture; the rest need a clip with sound. */
-const VIDEO_KINDS: EnhanceKind[] = ['stabilize', 'scenes'];
+const VIDEO_KINDS: EnhanceKind[] = ['stabilize', 'slowmo', 'scenes'];
 /** Tools without measurable progress show a running bar instead. */
 const NO_PROGRESS: EnhanceKind[] = ['scenes', 'beats', 'duck', 'silence'];
+/** Tools whose calculation Cancel can stop while it runs (it may take minutes). */
+const CANCELLABLE: EnhanceKind[] = ['stabilize', 'slowmo', 'denoise'];
 
 /** Clip tools with options: stabilise, denoise, loudness, scene cuts, beat markers, ducking. */
 export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: () => void }) {
@@ -44,6 +46,7 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
   );
   const [smoothing, setSmoothing] = useState(50);
   const [zoom, setZoom] = useState(true);
+  const [slowMode, setSlowMode] = useState<'flow' | 'blend'>('flow');
   const [strength, setStrength] = useState(50);
   const [voice, setVoice] = useState(true);
   const [target, setTarget] = useState<string>('-14');
@@ -54,6 +57,8 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
   const [minPause, setMinPause] = useState(0.6);
   const [keep, setKeep] = useState(0.12);
   const [progress, setProgress] = useState<number | null>(null);
+  const stopper = useRef<AbortController | null>(null);
+  const [stopping, setStopping] = useState(false);
 
   const single = kind !== 'loudness';
   const ready = single ? targets.length === 1 : targets.length > 0;
@@ -61,42 +66,72 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
   const run = async () => {
     setProgress(0);
     let ok = false;
-    if (kind === 'stabilize') ok = await stabilizeClip(targets[0], { smoothing, zoom }, setProgress);
-    else if (kind === 'denoise') ok = await denoiseClip(targets[0], { strength, voice }, setProgress);
-    else if (kind === 'loudness') {
-      const n = await normalizeLoudness(targets, Number(target), setProgress);
-      ok = n > 0;
-      toast(n > 0 ? t('enh.loudnessDone', { n }) : t('enh.loudnessNone'), n > 0 ? 'success' : 'error');
-    } else if (kind === 'scenes') {
-      const n = await splitAtScenes(targets[0], sensitivity);
-      toast(n > 0 ? t('tools.scenesDone', { n }) : t('tools.scenesNone'), n > 0 ? 'success' : 'info');
-      ok = true;
-    } else if (kind === 'beats') {
-      const r = await markBeats(targets[0], beatMode);
-      toast(r.count > 0 ? t('tools.beatsDone', { n: r.count, bpm: r.bpm || '—' }) : t('tools.beatsNone'), r.count > 0 ? 'success' : 'info');
-      ok = true;
-    } else if (kind === 'silence') {
-      const n = await removePauses(targets[0], { thresholdDb: silenceDb, minPause, keep });
-      toast(n > 0 ? t('tools.silenceDone', { n }) : t('tools.silenceNone'), n > 0 ? 'success' : 'info');
-      ok = n > 0;
-    } else {
-      const n = duckUnderVoice(targets[0], duckDb, sensitivity);
-      toast(n > 0 ? t('tools.duckDone', { n }) : t('tools.duckNone'), n > 0 ? 'success' : 'info');
-      ok = true;
+    const signal = CANCELLABLE.includes(kind) ? (stopper.current = new AbortController()).signal : undefined;
+    try {
+      if (kind === 'stabilize') ok = await stabilizeClip(targets[0], { smoothing, zoom }, setProgress, signal);
+      else if (kind === 'slowmo') ok = await smoothSlowMotion(targets[0], slowMode, setProgress, signal);
+      else if (kind === 'denoise') ok = await denoiseClip(targets[0], { strength, voice }, setProgress, signal);
+      else if (kind === 'loudness') {
+        const n = await normalizeLoudness(targets, Number(target), setProgress);
+        ok = n > 0;
+        toast(n > 0 ? t('enh.loudnessDone', { n }) : t('enh.loudnessNone'), n > 0 ? 'success' : 'error');
+      } else if (kind === 'scenes') {
+        const n = await splitAtScenes(targets[0], sensitivity);
+        toast(n > 0 ? t('tools.scenesDone', { n }) : t('tools.scenesNone'), n > 0 ? 'success' : 'info');
+        ok = true;
+      } else if (kind === 'beats') {
+        const r = await markBeats(targets[0], beatMode);
+        toast(r.count > 0 ? t('tools.beatsDone', { n: r.count, bpm: r.bpm || '—' }) : t('tools.beatsNone'), r.count > 0 ? 'success' : 'info');
+        ok = true;
+      } else if (kind === 'silence') {
+        const n = await removePauses(targets[0], { thresholdDb: silenceDb, minPause, keep });
+        toast(n > 0 ? t('tools.silenceDone', { n }) : t('tools.silenceNone'), n > 0 ? 'success' : 'info');
+        ok = n > 0;
+      } else {
+        const n = duckUnderVoice(targets[0], duckDb, sensitivity);
+        toast(n > 0 ? t('tools.duckDone', { n }) : t('tools.duckNone'), n > 0 ? 'success' : 'info');
+        ok = true;
+      }
+    } catch (e) {
+      // A file that cannot be read (Beat markers, scenes, pauses): say why; the dialog stays open and usable.
+      toast(errText(e), 'error');
+    } finally {
+      // After a cancel or a failure the dialog stays open and idle, so another method can be tried.
+      stopper.current = null;
+      setStopping(false);
+      setProgress(null);
     }
-    setProgress(null);
     if (ok) onClose();
   };
 
   const busy = progress !== null;
   const indeterminate = NO_PROGRESS.includes(kind);
+  // One value for the bar, its label and Cancel: whole percents rounded down, at most 99 until the tool
+  // reports it is done (1), so «100%» never shows while Cancel can still stop the calculation
+  // (AC2-media#2: stabilising reports up to 0.9995 before it is done). The nudge keeps 0.29 at 29%
+  // (0.29 × 100 is 28.999…).
+  const percent = progress === null || !(progress > 0) ? 0 : progress >= 1 ? 100 : Math.min(99, Math.floor(progress * 100 + 1e-9));
+  // At 100% the copy is made and being put in place: there is nothing left to stop.
+  const canStop = busy && CANCELLABLE.includes(kind) && percent < 100;
   return (
     <Modal
       title={t(`enh.${kind}` as I18nKey)}
+      // Esc, a click beside the dialog and its close button stay inert while busy: a long calculation is not thrown away by accident.
       onClose={busy ? undefined : onClose}
       footer={
         <>
-          <button className="btn" disabled={busy} onClick={onClose}>
+          <button
+            className={canStop ? 'btn danger' : 'btn'}
+            disabled={busy && (!canStop || stopping)}
+            onClick={
+              canStop
+                ? () => {
+                    setStopping(true);
+                    stopper.current?.abort();
+                  }
+                : onClose
+            }
+          >
             {t('common.cancel')}
           </button>
           <button className="btn primary" disabled={!ready || busy} onClick={() => void run()}>
@@ -113,6 +148,17 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
           <SliderField label={t('enh.smoothing')} value={smoothing} min={0} max={100} unit="%" defaultValue={50} onChange={(v) => setSmoothing(v)} />
           <ToggleField label={t('enh.zoom')} value={zoom} onChange={setZoom} />
         </>
+      )}
+      {kind === 'slowmo' && (
+        <SelectField
+          label={t('enh.slowmoMode')}
+          value={slowMode}
+          options={[
+            { value: 'flow', label: t('enh.slowmoFlow') },
+            { value: 'blend', label: t('enh.slowmoBlend') },
+          ]}
+          onChange={setSlowMode}
+        />
       )}
       {kind === 'denoise' && (
         <>
@@ -150,11 +196,11 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
       {busy && (
         <div className="export-status">
           <div className={`progress ${indeterminate ? 'indeterminate' : ''}`}>
-            <div style={{ width: `${Math.round(progress * 100)}%` }} />
+            <div style={{ width: `${percent}%` }} />
           </div>
           <div className="line">
             <span>{t('enh.working')}</span>
-            <span>{indeterminate ? '' : `${Math.round(progress * 100)}%`}</span>
+            <span>{indeterminate ? '' : `${percent}%`}</span>
           </div>
         </div>
       )}

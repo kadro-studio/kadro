@@ -39,8 +39,16 @@ function serve(port: MessagePortMain): void {
   port.start();
 }
 
+/** Whether a page has a port already. */
+let served = false;
+
 process.parentPort.on('message', (e) => {
-  if ((e.data as { type?: string })?.type === 'port' && e.ports[0]) serve(e.ports[0]);
+  if ((e.data as { type?: string })?.type !== 'port' || !e.ports[0]) return;
+  // A later port comes only with a new page load (after a crash, a reload): the page that ran
+  // the old exports and decoders is gone, so they stop now and their temp files go with them.
+  if (served) render.killAll();
+  served = true;
+  serve(e.ports[0]);
 });
 
 process.on('exit', () => render.killAll());

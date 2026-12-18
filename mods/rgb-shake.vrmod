@@ -2,6 +2,7 @@
   "format": 1,
   "id": "kadro.rgb-shake",
   "kind": "effect",
+  "moves": true,
   "name": "RGB shake",
   "nameRu": "Дрожь RGB",
   "nameUk": "Тремтіння RGB",

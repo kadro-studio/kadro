@@ -106,13 +106,14 @@ export function PublishDialog({ onClose }: { onClose: () => void }) {
           <button className="btn" onClick={onClose}>
             {t('common.cancel')}
           </button>
-          <button className="btn primary" disabled={!account || account.confirmed === false || !source || !title.trim() || !agree || busy} onClick={() => void submit()}>
+          <button className="btn primary" disabled={!account || account.valid === false || account.confirmed === false || !source || !title.trim() || !agree || busy} onClick={() => void submit()}>
             {busy ? t('pub.sending') : t('pub.send')}
           </button>
         </>
       }
     >
-      {!account && (
+      {/* A saved login the workshop no longer takes counts as signed out. */}
+      {(!account || account.valid === false) && (
         <div className="ws-pending-box">
           {t('pub.signInFirst')}{' '}
           <button className="link-btn" onClick={signIn}>

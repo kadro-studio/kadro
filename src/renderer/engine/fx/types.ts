@@ -5,7 +5,9 @@
 // toColor(uv); `progress` (0..1) and `ratio` (width / height) are available.
 // In both, uv (0,0) is the bottom-left corner, each parameter is available by
 // its id, and helpers rand(vec2), luma(vec3) and PI are predefined. Effects
-// also get u_size (source pixels) and u_time (seconds since the clip started).
+// also get u_size (source pixels) and u_time (seconds since the clip started;
+// under motion blur the frame's own moment, unless the effect sets `moves`).
+// An effect may react to the beat of the music: see BEAT_GLSL below.
 // Generator GLSL defines vec4 generate(vec2 uv) and draws an animated element
 // from nothing (overlays, backgrounds); it gets `time`, `ratio`, u_size and the
 // element's two colours as `colorA` / `colorB`, and returns straight RGBA.
@@ -45,15 +47,69 @@ export interface FxDef {
   colors?: [string, string];
   category?: 'overlay' | 'background';
   nameUk?: string;
+  /**
+   * Effects only: the effect moves the picture over time (a shake, a wave, a punch
+   * on the beat). With motion blur on its clip it is taken at each sample's moment
+   * and asks for more samples. Without it, it is drawn once per frame at the frame's
+   * moment (noise, flicker, colour, flashes), whatever the clip's motion blur.
+   */
+  moves?: boolean;
+  /**
+   * Built-ins only, with `moves`: false for parameter values (declaration order, as
+   * paramValues gives them) with which the effect stands still, e.g. a prism without
+   * pulse. It is then drawn once per frame, like an effect without `moves`.
+   */
+  movesWhen?: (values: readonly number[]) => boolean;
+}
+
+/**
+ * True for an effect that moves the picture (FxDef.moves) with these parameter values
+ * (see FxDef.movesWhen; without values the flag alone decides): only these are blurred
+ * by a clip's motion blur.
+ */
+export function movesPicture(def: Pick<FxDef, 'kind' | 'moves' | 'movesWhen'> & { source?: FxDef['source'] }, values?: readonly number[]): boolean {
+  if (def.kind !== 'effect' || def.moves !== true) return false;
+  // A definition read from a file (a mod, a project copy) never brings a predicate of its own.
+  return !values || def.source !== 'builtin' || typeof def.movesWhen !== 'function' || def.movesWhen(values);
 }
 
 export const MAX_FX_PARAMS = 8;
 
+/**
+ * What an effect shader gets when it mentions the beat. u_beat holds, for the
+ * hits this effect counts (its pattern): x seconds since the last hit, y seconds
+ * from that hit to the next, z the hit's number, w 1 when the project has a
+ * beat at all (music with a beat grid, or markers).
+ */
+export const BEAT_GLSL = `
+uniform vec4 u_beat;
+// 1 on a hit, fading out over \`fade\` seconds. 0 while the project has no beat.
+float beatHit(float fade) { return u_beat.w * exp(-5.0 * u_beat.x / max(fade, 0.001)); }
+// 0..1 from one hit to the next. Without a beat: a steady \`bpm\` counted from the clip's start.
+float beatPhase(float bpm) { return u_beat.w > 0.5 ? clamp(u_beat.x / max(u_beat.y, 0.001), 0.0, 1.0) : fract(u_time * bpm / 60.0); }
+`;
+
+const BEAT_NAMES = ['u_beat', 'beatHit', 'beatPhase'];
+
+/**
+ * True for effects whose shader uses the beat helpers. Shaders that happen to
+ * define these names themselves (or use them as parameter ids) are left alone,
+ * so nothing written before the helpers existed changes.
+ */
+export function usesBeat(def: Pick<FxDef, 'kind' | 'glsl' | 'params'>): boolean {
+  if (def.kind !== 'effect') return false;
+  if (!/\b(u_beat|beatHit|beatPhase)\b/.test(def.glsl)) return false;
+  if (def.params.some((p) => BEAT_NAMES.includes(p.id))) return false;
+  return !/\b(float|vec[234]|int|bool|uniform\s+\w+)\s+(u_beat|beatHit|beatPhase)\b/.test(def.glsl);
+}
+
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,31}$/;
+// Parameter ids that would break the code around a shader once #defined (its helpers and names;
+// kd_…: the names of an effect pass with a margin, after an outline, see engine/gl.ts) or that GLSL reserves.
 const RESERVED = new Set([
   'uv', 'progress', 'ratio', 'src', 'fromColor', 'toColor', 'effect', 'transition', 'rand', 'luma', 'PI',
   'half', 'sample', 'input', 'output', 'filter', 'texture', 'main', 'common', 'partition', 'active',
-  'generate', 'time', 'colorA', 'colorB',
+  'generate', 'time', 'colorA', 'colorB', 'kd_padUv', 'kd_padKeep', 'kd_padSrc', 'kd_padDst', 'kd_padPx',
 ]);
 
 /** Validates an untrusted definition (mods, project files). Returns an error or null. */

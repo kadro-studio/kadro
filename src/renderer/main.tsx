@@ -27,17 +27,25 @@ import * as presets from './store/presets';
 import * as userFonts from './store/userFonts';
 import * as keymap from './keymap';
 import * as templates from './store/templates';
+import * as workshopStore from './store/workshop';
+import * as beats from './store/beats';
+import * as rhythm from './core/rhythm';
+import * as speedMath from './core/speed';
+import * as speedStore from './store/speed';
 
 applyTheme(usePrefs.getState().theme);
 void loadUserFonts();
 editor.loadProject(actions.freshProject(t('top.untitled')), null);
+// Music gets its beat grid in the background as soon as something follows the beat.
+beats.watchBeats();
 
 // Automation/debug handle (used by scripts/smoke.mjs and handy in DevTools).
-(window as unknown as { __vr: unknown }).__vr = { ...actions, ...editor, ...media, ...enhance, ...prefsStore, ...tools, ...dynamic, ...presets, ...userFonts, ...keymap, player, runExport, setLang, Compositor };
+(window as unknown as { __vr: unknown }).__vr = { ...actions, ...editor, ...media, ...enhance, ...prefsStore, ...tools, ...dynamic, ...presets, ...userFonts, ...keymap, ...beats, ...speedStore, rhythm, speedMath, player, runExport, setLang, Compositor };
 (window as unknown as { __vrFx: unknown }).__vrFx = { ...fxRegistry, fxThumbnail };
 (window as unknown as { __vrMods: unknown }).__vrMods = mods;
 (window as unknown as { __vrAi: unknown }).__vrAi = { ...aiTasks, aiDevice };
 (window as unknown as { __vrTpl: unknown }).__vrTpl = templates;
+(window as unknown as { __vrWs: unknown }).__vrWs = workshopStore;
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

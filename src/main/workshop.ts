@@ -149,6 +149,60 @@ export function acceptAuthRedirect(url: string): boolean {
 // ---------------------------------------------------------------------------
 // Requests
 
+/** Plugin codes passed on as WORKSHOP_<CODE>: errText in the renderer has words for each. */
+const KNOWN_CODES = ['kw_empty', 'kw_too_long', 'kw_links', 'kw_rate', 'kw_off', 'kw_own', 'kw_reason', 'kw_not_found', 'kw_forbidden', 'kw_store'];
+
+/**
+ * Any 401: the site does not take the stored login (the plugin's kw_auth, or
+ * WordPress refusing the application password, whatever the code and the
+ * site's language). The renderer asks the user to sign in again.
+ */
+const SIGNED_OUT = 'WORKSHOP_SIGNED_OUT';
+
+/**
+ * A plain Error that also carries the HTTP status, read by account() here. IPC
+ * passes on only String(err), so the renderer still gets "Error: <message>".
+ */
+const httpError = (message: string, status: number) => Object.assign(new Error(message), { status });
+
+/** A reply's JSON (null for an empty body), or undefined when it is not JSON (e.g. a hosting error page). */
+function json(text: string): unknown {
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The error for a reply that failed (an error status, or a page that is not the workshop's JSON).
+ * Refusals the renderer has words for become their tokens. Any other failure is told by its status as
+ * WORKSHOP_HTTP_<status> (fix round 2e, AP-ui#3: these reached the user in English, as "Not signed in",
+ * "Workshop is not available", "HTTP 503" or the server's own message): the renderer words it by kind
+ * in the user's language (403: not signed in, or no rights for a login the site takes; 404: not
+ * available; the rest: the server failed, with the status). What the site said follows after ": ",
+ * only for the renderer's console.warn. A refusal the plugin words itself (a 4xx other than 403 and
+ * 404 with a message: a check of a published file, the daily limit) still passes its message on.
+ */
+function replyError(status: number, data: unknown, text: string): Error {
+  const msg = (data as { message?: unknown } | null)?.message;
+  // The renderer explains these in the user's language (and offers to resend the letter).
+  const code = (data as { code?: string } | null)?.code;
+  const fail = (m: string) => httpError(m, status);
+  if (code === 'kw_unconfirmed') return fail('WORKSHOP_UNCONFIRMED');
+  if (code === 'kw_resend_limit') return fail('WORKSHOP_RESEND_LIMIT');
+  if (code === 'kw_mail_failed') return fail('WORKSHOP_MAIL_FAILED');
+  // Refusals the renderer has words for, from any route.
+  if (code && KNOWN_CODES.includes(code)) return fail(`WORKSHOP_${code.slice(3).toUpperCase()}`);
+  if (status === 401) return fail(SIGNED_OUT);
+  const said = typeof msg === 'string' ? msg.replace(/<[^>]+>/g, '') : '';
+  if (said && status !== 403 && status !== 404 && status < 500) return fail(said);
+  // A page that is not JSON: its title, or a few of its words.
+  const page = data === undefined ? (/<title[^>]*>([^<]*)/i.exec(text)?.[1] ?? text.replace(/<[^>]*>/g, ' ')) : '';
+  const detail = (said || page).replace(/\s+/g, ' ').trim().slice(0, 200);
+  return fail(`WORKSHOP_HTTP_${status}${detail ? `: ${detail}` : ''}`);
+}
+
 async function call<T>(method: string, route: string, body?: FormData, auth = false): Promise<T> {
   await ready();
   const url = checkUrl(`${apiBase()}${route}`);
@@ -159,23 +213,13 @@ async function call<T>(method: string, route: string, body?: FormData, auth = fa
     signal: AbortSignal.timeout(60000),
   });
   const text = await r.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    // not JSON (e.g. a hosting error page)
-  }
-  if (!r.ok) {
-    const msg = (data as { message?: string } | null)?.message;
-    // The renderer explains these in the user's language (and offers to resend the letter).
-    const code = (data as { code?: string } | null)?.code;
-    if (code === 'kw_unconfirmed') throw new Error('WORKSHOP_UNCONFIRMED');
-    if (code === 'kw_resend_limit') throw new Error('WORKSHOP_RESEND_LIMIT');
-    if (code === 'kw_mail_failed') throw new Error('WORKSHOP_MAIL_FAILED');
-    if (r.status === 401 || r.status === 403) throw new Error(msg || 'Not signed in');
-    if (r.status === 404 && !msg) throw new Error('Workshop is not available');
-    throw new Error(msg ? msg.replace(/<[^>]+>/g, '') : `HTTP ${r.status}`);
-  }
+  const data = json(text);
+  if (!r.ok) throw replyError(r.status, data, text);
+  // A page instead of the workshop's answer, though its status says it went well (a parked or suspended
+  // site, a "coming soon" page): the request did not reach the workshop. It fails as such a page does with
+  // an error status (WORKSHOP_HTTP_<status>); it used to come back as null, so the caller reported
+  // success or broke on it (review of fix round 2e). An empty body (204) is still a success.
+  if (data === undefined) throw replyError(r.status, data, text);
   return data as T;
 }
 
@@ -214,6 +258,27 @@ export function reportItem(id: number, reason: string): Promise<unknown> {
   return call('POST', `/items/${Number(id)}/report`, form, true);
 }
 
+/** Comments under a published work, newest first (signed in, the list marks the user's own). */
+export function listComments(id: number, page: number): Promise<unknown> {
+  return call('GET', `/items/${Number(id)}/comments?page=${Math.max(1, Number(page) || 1)}&per_page=20&order=desc`, undefined, true);
+}
+
+export function addComment(id: number, content: string): Promise<unknown> {
+  const form = new FormData();
+  form.set('content', content);
+  return call('POST', `/items/${Number(id)}/comments`, form, true);
+}
+
+export function deleteComment(commentId: number): Promise<unknown> {
+  return call('DELETE', `/comments/${Number(commentId)}`, undefined, true);
+}
+
+export function reportComment(commentId: number, reason: string): Promise<unknown> {
+  const form = new FormData();
+  form.set('reason', reason);
+  return call('POST', `/comments/${Number(commentId)}/report`, form, true);
+}
+
 export function resendConfirm(): Promise<unknown> {
   return call('POST', '/me/confirm', undefined, true);
 }
@@ -227,7 +292,17 @@ export async function downloadItem(id: number): Promise<Uint8Array> {
   await ready();
   const url = checkUrl(`${apiBase()}/items/${Number(id)}/file`);
   const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(120000) });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  if (!r.ok) {
+    // As for the other requests (AP-ui#3; was "HTTP <status>"): a work that is gone says so (kw_not_found).
+    const text = await r.text().catch(() => '');
+    throw replyError(r.status, json(text), text);
+  }
+  // The site sends a work's file as application/octet-stream: a web page here is the hosting's, not the
+  // file (as for call() above; it used to be installed as the work and fail in English).
+  if (/^text\/html/i.test(r.headers.get('content-type') ?? '')) {
+    const text = await r.text().catch(() => '');
+    throw replyError(r.status, undefined, text);
+  }
   const len = Number(r.headers.get('content-length') || 0);
   if (len > MAX_DOWNLOAD) throw new Error('File is too large');
   const buf = new Uint8Array(await r.arrayBuffer());
@@ -256,8 +331,12 @@ export async function account(): Promise<WorkshopAccount | null> {
   try {
     return await call<WorkshopAccount>('GET', '/me', undefined, true);
   } catch (e) {
-    // Keep the stored login when the site is just unreachable.
-    if (e instanceof Error && /Not signed in|Invalid|incorrect/i.test(e.message)) return { name: a.user, login: a.user, valid: false };
+    // The site answered and does not let this login in: any 401 (whatever the
+    // code and the site's language), or a 403 as before.
+    const status = (e as { status?: number } | null)?.status;
+    if (status === 401 || status === 403) return { name: a.user, login: a.user, valid: false };
+    // No answer, a timeout, 404, 429, 5xx, a workshop that is not open or an
+    // insecure address: the stored login is kept.
     return { name: a.user, login: a.user, valid: true, offline: true };
   }
 }

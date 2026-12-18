@@ -53,11 +53,20 @@ export interface RunOptions {
   collectStdout?: boolean;
   /** Working directory (lets filter arguments use bare file names). */
   cwd?: string;
+  /**
+   * Stops the process when aborted: it is killed and the result comes with code null.
+   * Already aborted: rejects with 'Cancelled' and starts nothing.
+   */
+  signal?: AbortSignal;
 }
 
 /** Runs a process to completion and collects its output. */
 export function run(bin: string, args: string[], opts: RunOptions = {}): Promise<RunResult> {
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error('Cancelled'));
+      return;
+    }
     let child: ChildProcess;
     try {
       child = spawn(bin, args, { windowsHide: true, cwd: opts.cwd });
@@ -65,6 +74,9 @@ export function run(bin: string, args: string[], opts: RunOptions = {}): Promise
       reject(e);
       return;
     }
+    const stop = () => child.kill();
+    opts.signal?.addEventListener('abort', stop, { once: true });
+    const unhook = () => opts.signal?.removeEventListener('abort', stop);
     const collect = opts.collectStdout ?? !opts.onStdout;
     const out: Buffer[] = [];
     let err = '';
@@ -78,8 +90,14 @@ export function run(bin: string, args: string[], opts: RunOptions = {}): Promise
       if (err.length > 64_000) err = err.slice(-32_000);
       opts.onStderr?.(s);
     });
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout: Buffer.concat(out), stderr: err }));
+    child.on('error', (e) => {
+      unhook();
+      reject(e);
+    });
+    child.on('close', (code) => {
+      unhook();
+      resolve({ code, stdout: Buffer.concat(out), stderr: err });
+    });
   });
 }
 

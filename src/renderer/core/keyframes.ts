@@ -55,6 +55,43 @@ export function propValue(clip: Clip, prop: AnimProp, localT: number): number {
   return baseValue(clip, prop);
 }
 
+/**
+ * Where a motion-blur sample at `at` reads keyframes when its frame stands at
+ * `frame` (clip-local seconds). A 'hold' key whose next key has another value
+ * jumps just after that next key's time, or at that time itself when the next
+ * key is the last one (evalKeyframes gives the last value from its time on); a
+ * sample stays on the frame's side of every such jump, so a jump behaves like a
+ * cut. Anything else reads at `at`.
+ */
+export function holdSide(kfs: Keyframe[], frame: number, at: number): number {
+  if (at > frame) {
+    for (let i = 0; i + 1 < kfs.length; i++) {
+      if (kfs[i].ease !== 'hold' || kfs[i + 1].v === kfs[i].v) continue;
+      const j = kfs[i + 1].t;
+      if (j >= frame && j < at) return Math.max(frame, j - 1e-6);
+    }
+  } else if (at < frame) {
+    for (let i = kfs.length - 2; i >= 0; i--) {
+      if (kfs[i].ease !== 'hold' || kfs[i + 1].v === kfs[i].v) continue;
+      const j = kfs[i + 1].t;
+      // A frame standing exactly on the last key has made the jump into it.
+      if (j >= at && (j < frame || (j === frame && i + 2 === kfs.length))) return Math.min(frame, j + 1e-6);
+    }
+  }
+  return at;
+}
+
+/**
+ * A property for the motion-blur sample at clip-local `at` of the frame at
+ * `frame`: as propValue, but never across a 'hold' jump the frame has not made
+ * (see holdSide). With at === frame it is simply propValue.
+ */
+export function sampleProp(clip: Clip, prop: AnimProp, frame: number, at: number): number {
+  const kfs = clip.keyframes[prop];
+  if (at === frame || !kfs || kfs.length < 2) return propValue(clip, prop, at);
+  return evalKeyframes(kfs, holdSide(kfs, frame, at));
+}
+
 export function isAnimated(clip: Clip, prop: AnimProp): boolean {
   return (clip.keyframes[prop]?.length ?? 0) > 0;
 }

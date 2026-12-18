@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
+import { create } from 'zustand';
 import type { StorageInfo, StorageKind } from '../../shared/api';
 import { api } from '../api';
-import { toast, useEditor } from '../store/editor';
+import { setRuntime, toast, useEditor } from '../store/editor';
 import { analyzeMedia } from '../store/media';
 import { askText, confirmAction } from '../store/prompt';
 import { openAccount, refreshAccount, signIn, signOut, useWorkshop } from '../store/workshop';
 import { themePreview } from '../workshop/items';
 import { uid } from '../core/project';
-import { setLang, useLang, useT, type I18nKey } from '../i18n';
+import { setLang, useLang, useT, type I18nKey, type Params } from '../i18n';
 import { setPrefs, setTheme, usePrefs } from '../store/prefs';
 import { ACCENTS, SURFACES, type Corners } from '../store/theme';
 import { Modal } from './Modal';
@@ -147,12 +148,16 @@ function WorkshopAccountSection() {
   const saveManual = async () => {
     await api.workshopSaveLogin(user.trim(), password.trim());
     setPassword('');
-    await refreshAccount();
-    const a = useWorkshop.getState().account;
+    // What the site said about this login (the store shows only the latest request's answer).
+    const a = await refreshAccount();
     if (a?.valid) {
       setManual(false);
       toast(t('ws.signedIn'), 'success');
-    } else toast(t('ws.signInFailed'), 'error');
+    } else {
+      // A login the workshop refused is not kept; the form stays open for a correction.
+      if (a?.valid === false) signOut();
+      toast(t('ws.signInFailed'), 'error');
+    }
   };
   return (
     <>
@@ -163,6 +168,13 @@ function WorkshopAccountSection() {
       <div className="row" style={{ gap: 8 }}>
         {account ? (
           <>
+            {/* The saved login no longer works: signing in again replaces it. */}
+            {account.valid === false && (
+              <button className="btn primary" onClick={signIn}>
+                <Icon name="globe" size={16} />
+                {t('prefs.ws.signInBrowser')}
+              </button>
+            )}
             <button className="btn" onClick={openAccount}>
               <Icon name="globe" size={16} />
               {t('ws.myAccount')}
@@ -264,45 +276,96 @@ function MinePage() {
   );
 }
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} KB`;
-  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+type Translate = (key: I18nKey, params?: Params) => string;
+
+/**
+ * A size on disk in the interface language: "3.2 MB", in Ukrainian «3,2 МБ». The digits are the
+ * same in every language; the units and the decimal mark are the language's (the same words as
+ * formatBytes uses for the other sizes in the app).
+ */
+function formatSize(bytes: number, t: Translate): string {
+  const num = (x: string) => x.replace('.', t('storage.decimalMark'));
+  if (bytes < 1024 ** 2) return t('storage.kb', { n: Math.round(bytes / 1024) });
+  if (bytes < 1024 ** 3) return t('storage.mb', { n: num((bytes / 1024 ** 2).toFixed(1)) });
+  return t('storage.gb', { n: num((bytes / 1024 ** 3).toFixed(2)) });
 }
 
-const STORAGE_ROWS: { kind: StorageKind; label: I18nKey; hint: I18nKey }[] = [
+interface StorageRow {
+  kind: StorageKind;
+  label: I18nKey;
+  hint: I18nKey;
+  /** What the confirmation says instead of the plain "deleted from disk". */
+  warn?: I18nKey;
+}
+
+const STORAGE_ROWS: StorageRow[] = [
   { kind: 'cache', label: 'storage.cache', hint: 'storage.cacheHint' },
+  { kind: 'processed', label: 'storage.processed', hint: 'storage.processedHint', warn: 'storage.clearProcessedText' },
   { kind: 'library', label: 'storage.library', hint: 'storage.libraryHint' },
   { kind: 'models', label: 'storage.models', hint: 'storage.modelsHint' },
 ];
 
+/**
+ * The sizes last read and the row being cleared. They live outside the page: a page opened again
+ * while a clear runs (another tab and back, or Preferences closed and opened again) shows the clear
+ * in progress, keeps every Clear off, and gets the sizes read after it.
+ */
+const useStorage = create<{ info: StorageInfo | null; clearing: StorageKind | null }>(() => ({ info: null, clearing: null }));
+// The sizes are read several times around a clear: only the latest reading is shown.
+let sizeReads = 0;
+function readSizes(): void {
+  const n = ++sizeReads;
+  void api.storageInfo().then((info) => {
+    if (n === sizeReads) useStorage.setState({ info });
+  });
+}
+
+/** Asks, then clears one row; after a cache or processed clear the open project's media are checked again. */
+async function clearRow(row: StorageRow, t: Translate): Promise<void> {
+  const ok = await confirmAction({ title: t('storage.clearTitle', { name: t(row.label) }), message: t(row.warn ?? 'storage.clearText'), confirm: t('storage.clear'), cancel: t('common.cancel'), danger: true });
+  if (!ok) return;
+  // Proxies are in the media cache: before their files are deleted, the preview lets go of them
+  // (it plays the original until a new proxy is made, and then reloads it).
+  if (row.kind === 'cache') {
+    const { project, runtime } = useEditor.getState();
+    for (const m of project.media) if (runtime[m.id]?.proxyPath) setRuntime(m.id, { proxyPath: null });
+  }
+  useStorage.setState({ clearing: row.kind });
+  try {
+    await api.clearStorage(row.kind);
+  } finally {
+    useStorage.setState({ clearing: null });
+    // Thumbnails, waveforms and proxies of the open project are made again (a media whose
+    // processed copy is gone shows "File not found" in the Media panel). The sizes are read
+    // now and once more when that is done.
+    const checks = row.kind === 'cache' || row.kind === 'processed' ? useEditor.getState().project.media.map((m) => analyzeMedia(m)) : [];
+    readSizes();
+    if (checks.length) void Promise.allSettled(checks).then(readSizes);
+  }
+}
+
 function StoragePage() {
   const t = useT();
-  const [info, setInfo] = useState<StorageInfo | null>(null);
-  const refresh = () => void api.storageInfo().then(setInfo);
-  useEffect(refresh, []);
-  const clear = async (kind: StorageKind, label: string) => {
-    const ok = await confirmAction({ title: t('storage.clearTitle', { name: label }), message: t('storage.clearText'), confirm: t('storage.clear'), cancel: t('common.cancel'), danger: true });
-    if (!ok) return;
-    await api.clearStorage(kind);
-    // Thumbnails, waveforms and proxies of the open project are rebuilt.
-    if (kind === 'cache') for (const m of useEditor.getState().project.media) void analyzeMedia(m);
-    refresh();
-  };
+  const info = useStorage((s) => s.info);
+  // The row being cleared: no Clear can be pressed until it is done.
+  const clearing = useStorage((s) => s.clearing);
+  // Editing proxies are made in the background: the sizes are read again when the last one is done.
+  const optimizing = useEditor((s) => s.project.media.some((m) => s.runtime[m.id]?.optimizing === true));
+  useEffect(readSizes, [optimizing]);
   return (
     <>
       {STORAGE_ROWS.map((r) => (
         <div key={r.kind} className="storage-row">
           <div>
             <div className="storage-title">
-              {t(r.label)} <span>{info ? formatSize(info[r.kind]) : '…'}</span>
+              {t(r.label)} <span>{info ? formatSize(info[r.kind], t) : '…'}</span>
             </div>
             <div className="panel-hint" style={{ margin: 0 }}>
               {t(r.hint)}
             </div>
           </div>
-          <button className="btn small danger" disabled={!info || info[r.kind] === 0} onClick={() => void clear(r.kind, t(r.label))}>
-            {t('storage.clear')}
+          <button className="btn small danger" disabled={!info || info[r.kind] === 0 || clearing !== null} onClick={() => void clearRow(r, t)}>
+            {t(clearing === r.kind ? 'storage.clearing' : 'storage.clear')}
           </button>
         </div>
       ))}

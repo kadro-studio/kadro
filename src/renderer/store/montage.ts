@@ -1,13 +1,13 @@
 // Auto montage: the chosen videos and photos cut to the beat of a song, with
 // transitions, a punch-in on every cut and a blurred fill for pictures of another
 // shape. The result is ordinary clips on two new tracks, made in one undo step.
-import { api } from '../api';
-import { analyzeBeats } from '../core/beats';
 import { emptySlot, makeClip } from '../core/project';
+import { MAX_ANALYSIS } from '../core/rhythm';
 import { snapToFrame } from '../core/time';
 import type { Clip, MediaAsset } from '../core/types';
 import { t } from '../i18n';
 import { adaptToFirstMedia, addTrackDraft } from './actions';
+import { beatsThrough, gridFor } from './beats';
 import { edit, select, toast, useEditor } from './editor';
 
 /** Beats per shot; 'auto' aims at shots of about one to two seconds. */
@@ -78,8 +78,13 @@ export async function buildMontage(o: MontageOptions): Promise<MontageResult> {
     .filter((m): m is MediaAsset => !!m && (m.kind === 'video' || m.kind === 'image') && !emptySlot(m));
   if (!music || pics.length === 0) throw new Error(t('mt.needBoth'));
   const length = Math.max(1, Math.min(music.duration, o.length ?? music.duration));
-  const pcm = await api.readPcm(music.path, 0, length);
-  const { bpm, beats } = analyzeBeats(pcm, 16000);
+  // The song's beat grid stays with the project: the result also shows the beats and can take effects on the beat.
+  // If the user removed the song's beat, it is found for this montage only and stays removed.
+  const grid = await gridFor(music.id);
+  const bpm = grid?.bpm ?? 0;
+  // A song longer than the stretch its grid is found in: the beats after it are found now (and not
+  // kept), joined to the grid at the seam as the tools join them (beatsThrough).
+  const beats = !grid ? [] : length > MAX_ANALYSIS + 1e-3 ? await beatsThrough(music, grid, length) : grid.times.filter((x) => x < length);
 
   adaptToFirstMedia(pics[0]);
   const { fps, width: W, height: H } = useEditor.getState().project.settings;

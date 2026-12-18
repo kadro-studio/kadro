@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AppInfo, AutosaveData, EncoderChoice, ExportFormat, ExportQuality, ExportResult, HwEncoder } from '../../shared/api';
+import type { AppInfo, AutosaveData, EncoderChoice, ExportFormat, ExportQuality, HwEncoder } from '../../shared/api';
 import { setPrefs, usePrefs } from '../store/prefs';
 import { restoreAutosave } from '../store/autosave';
 import { emptySlot, projectDuration } from '../core/project';
 import { formatBytes, formatDuration } from '../core/time';
-import { AUDIO_ONLY, runExport, type CancelToken, type ExportProgress } from '../engine/exporter';
+import { AUDIO_ONLY, runExport, type CancelToken, type ExportFailure, type ExportOutcome, type ExportProgress } from '../engine/exporter';
+import type { ReadProblem, WriteProblem } from '../core/readProblem';
 import { player } from '../engine/player';
 import { useT, type I18nKey } from '../i18n';
 import { api } from '../api';
@@ -15,10 +16,10 @@ import { Icon } from '../ui/Icon';
 import { IconButton } from '../ui/controls';
 import { deletePreset, saveExportPreset, usePresets, type ExportPreset } from '../store/presets';
 import { Modal } from './Modal';
-import { BackgroundDialog, SubtitlesDialog } from './AiDialog';
+import { BackgroundDialog, FreezeHeroDialog, SubtitlesDialog } from './AiDialog';
 import { CreditsDialog, EnhanceDialog, PasteAttributesDialog, VoiceoverDialog, type EnhanceKind } from './ToolDialogs';
 
-const ENHANCE_KINDS: EnhanceKind[] = ['stabilize', 'denoise', 'loudness', 'scenes', 'beats', 'duck', 'silence'];
+const ENHANCE_KINDS: EnhanceKind[] = ['stabilize', 'slowmo', 'denoise', 'loudness', 'scenes', 'beats', 'duck', 'silence'];
 import { PrefsDialog } from './PrefsDialog';
 import { ShortcutsDialog } from './ShortcutsDialog';
 import { ShadertoyDialog } from './ShadertoyDialog';
@@ -42,6 +43,7 @@ export function Dialogs() {
   if (dialog === 'prefs') return <PrefsDialog onClose={close} />;
   if (dialog === 'ai-subs') return <SubtitlesDialog onClose={close} />;
   if (dialog === 'ai-bg') return <BackgroundDialog onClose={close} />;
+  if (dialog === 'ai-hero') return <FreezeHeroDialog onClose={close} />;
   if (dialog === 'paste-attrs') return <PasteAttributesDialog onClose={close} />;
   if (dialog === 'voiceover') return <VoiceoverDialog onClose={close} />;
   if (dialog === 'credits') return <CreditsDialog onClose={close} />;
@@ -112,6 +114,23 @@ const BUILTIN_EXPORTS: (Omit<ExportPreset, 'name'> & { nameKey: I18nKey })[] = [
 ];
 const AUDIO_RATES = [96, 128, 160, 192, 256, 320];
 
+/** The short reason of each read problem (core/readProblem.ts PROBLEM_TEXT): the export window says it when it renders. */
+const READ_PROBLEM: Record<ReadProblem, I18nKey> = { notFound: 'beat.errNotFound', noSound: 'beat.errNoSound', unreadable: 'beat.errUnreadable' };
+
+/** The short reason of each write problem (core/readProblem.ts WRITE_PROBLEM_TEXT), as above. */
+const WRITE_PROBLEM: Record<WriteProblem, I18nKey> = { noFolder: 'export.errNoFolder', noRights: 'export.errNoRights', noSpace: 'export.errNoSpace', unwritable: 'export.errUnwritable' };
+
+/**
+ * A failed export in the language the window shows (as engine/exporter.ts says it in `error`): the file it could
+ * not read or write, and why; or the encoder's own words under a head in words.
+ */
+function readFailureText(t: ReturnType<typeof useT>, f: ExportFailure): string {
+  if (f.what === 'output') return t('export.writeFailed', { name: f.name, reason: t(WRITE_PROBLEM[f.problem]) });
+  if (f.what === 'encoder') return f.said ? t('export.encoderFailed', { err: f.said }) : t('export.workerStopped');
+  const reason = t(READ_PROBLEM[f.problem]);
+  return f.what === 'frames' ? t('export.decodeFailed', { name: f.name, err: reason }) : t('export.soundFailed', { name: f.name, reason });
+}
+
 function ExportDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
   const project = useEditor((s) => s.project);
@@ -132,7 +151,7 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   const [outPath, setOutPath] = useState('');
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<ExportResult | null>(null);
+  const [result, setResult] = useState<ExportOutcome | null>(null);
   const token = useRef<CancelToken>({ cancelled: false });
   const encoder = usePrefs((p) => p.encoder);
   // Plain values from the store: an object built in the selector would change on every read.
@@ -190,7 +209,8 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     if (!bitrate || !supportsBitrate) return null;
     const seconds = useRange && marked ? marked.end - marked.start : duration;
     const audio = (audioBitrate || (format === 'webm' ? 160 : 192)) * 1000;
-    return formatBytes(((bitrate * 1e6 + audio) / 8) * seconds);
+    // In the interface language: «файл ≈ 45,2 МБ».
+    return formatBytes(((bitrate * 1e6 + audio) / 8) * seconds, t);
   })();
 
   useEffect(() => {
@@ -233,23 +253,31 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     setResult(null);
     setProgress(null);
     const range = useRange && marked ? marked : undefined;
-    const r = await runExport(
-      {
-        outPath: target,
-        format,
-        width,
-        height: h,
-        fps,
-        quality,
-        bitrate: supportsBitrate && bitrate ? bitrate : undefined,
-        audioBitrate: supportsAudioRate && audioBitrate ? audioBitrate : undefined,
-        encoder,
-        range,
-      },
-      setProgress,
-      token.current,
-    );
-    setRunning(false);
+    let r: ExportOutcome;
+    try {
+      r = await runExport(
+        {
+          outPath: target,
+          format,
+          width,
+          height: h,
+          fps,
+          quality,
+          bitrate: supportsBitrate && bitrate ? bitrate : undefined,
+          audioBitrate: supportsAudioRate && audioBitrate ? audioBitrate : undefined,
+          encoder,
+          range,
+        },
+        setProgress,
+        token.current,
+      );
+    } catch (e) {
+      // Anything runExport throws is shown like a failed export.
+      r = { ok: false, error: token.current.cancelled ? 'cancelled' : e instanceof Error ? e.message : String(e) };
+    } finally {
+      // Whatever happened, the dialog can be closed again.
+      setRunning(false);
+    }
     if (r.error === 'cancelled') {
       setProgress(null);
       return;
@@ -258,6 +286,10 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
       setResult({ ok: false, error: t('export.empty') });
       return;
     }
+    // What the main process said, as errText (store/media.ts) gives it: without Electron's "Error invoking remote
+    // method …" prefix (an export that went through the main process instead of the media worker), and a media path
+    // the main process does not open (main/paths.ts NOT_LOCAL) in words.
+    if (r.error) r = { ...r, error: r.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, '').split('KADRO_NOT_LOCAL_FILE').join(t('media.notLocal')) };
     setResult(r);
     if (r.ok) setOutPath(target);
   };
@@ -439,7 +471,7 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
               <select className="select" value={fps} disabled={running} onChange={(e) => manual(setFps)(Number(e.target.value))}>
                 {[...new Set([s.fps, 10, 12, 15, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120])].sort((a, b) => a - b).map((x) => (
                   <option key={x} value={x}>
-                    {x} fps
+                    {t('common.fps', { fps: x })}
                   </option>
                 ))}
               </select>
@@ -497,15 +529,22 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
             <div style={{ width: `${pct}%` }} />
           </div>
           <div className="line">
-            <span>{progress?.phase === 'finish' ? t('export.encoding') : t('export.rendering', { n: progress?.frame ?? 0, total: progress?.total ?? 0 })}</span>
-            <span>{progress && progress.phase === 'render' ? t('export.eta', { fps: progress.fps.toFixed(1), eta }) : ''}</span>
+            <span>
+              {progress?.phase === 'beats'
+                ? t('beat.working')
+                : progress?.phase === 'finish'
+                  ? t('export.encoding')
+                  : t('export.rendering', { n: progress?.frame ?? 0, total: progress?.total ?? 0 })}
+            </span>
+            <span>{progress && progress.phase === 'render' && progress.frame > 0 ? t('export.eta', { fps: progress.fps.toFixed(1), eta }) : ''}</span>
           </div>
         </div>
       )}
       {result?.ok && (
         <div className="success-box">
           <Icon name="check" size={20} />
-          <span style={{ flex: 1 }}>
+          {/* styles.css: this column can shrink and wrap, so the button stays inside the box. */}
+          <span>
             {t('export.done')}
             {result.stats && (
               <span className="panel-hint" style={{ display: 'block', margin: 0 }}>
@@ -522,10 +561,23 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
           </button>
         </div>
       )}
+      {/* Music whose sound could not be read ("song.mp3: file not found"): a warning of its own under the result,
+          said in the language the window shows now, reasons included. */}
+      {result?.ok && !!result.beatErrors?.length && (
+        <div className="export-warn">{t('export.noBeat', { list: result.beatErrors.map((x) => `${x.name}: ${t(READ_PROBLEM[x.problem])}`).join('; ') })}</div>
+      )}
+      {/* Files not found, whose pictures the export left out (as 0.4.1 did): one warning naming them («Цей файл…» for one). */}
+      {result?.ok && !!result.missing?.length && (
+        <div className="export-warn">{t(result.missing.length === 1 ? 'export.missingFile' : 'export.missingFiles', { list: result.missing.join(', ') })}</div>
+      )}
+      {/* Pictures that are there but could not be read (damaged), left out as 0.4.1 left them out: one more. */}
+      {result?.ok && !!result.unreadable?.length && (
+        <div className="export-warn">{t(result.unreadable.length === 1 ? 'export.unreadableFile' : 'export.unreadableFiles', { list: result.unreadable.join(', ') })}</div>
+      )}
       {result && !result.ok && (
         <>
-          <strong style={{ color: 'var(--danger)' }}>{t('export.failed')}</strong>
-          <div className="error-box">{result.error}</div>
+          <strong className="error-title">{t('export.failed')}</strong>
+          <div className="error-box">{result.failure ? readFailureText(t, result.failure) : result.error}</div>
         </>
       )}
     </Modal>

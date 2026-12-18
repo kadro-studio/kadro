@@ -2,6 +2,7 @@
 import { api } from './api';
 import { SITE_URL, SOURCE_URL } from '../shared/brand';
 import { projectDuration } from './core/project';
+import { oneGroup } from './core/links';
 import { player } from './engine/player';
 import { setLang, t, useLang } from './i18n';
 import {
@@ -33,6 +34,7 @@ import {
 } from './store/actions';
 import { redo, select, toast, undo, useEditor } from './store/editor';
 import { importViaDialog } from './store/media';
+import { usePrompt } from './store/prompt';
 import { setPrefs, usePrefs } from './store/prefs';
 import { commandFor, comboFromEvent, shortcutLabel } from './keymap';
 import { exportSrt } from './ai/tasks';
@@ -128,8 +130,13 @@ const RUN: Record<string, () => void> = {
   zoomFit: () => zoomToFit(timelineWidth()),
   freeze: () => void freezeFrame(),
   reverse: () => {
-    const sel = useEditor.getState().selection;
-    if (sel.length === 1) void reverseClip(sel[0]);
+    // A click on a video with sound selects the picture with its sound (one linked group, linking on):
+    // the clicked clip comes first and is reversed as its own menu does it, its partners with it
+    // (AC2-tools#3). With linking off reverseClip leaves the partners alone, so two clips selected
+    // then stay a selection of two, which Reverse does not take.
+    const s = useEditor.getState();
+    const sel = s.selection;
+    if (sel.length === 1 || (s.linking && oneGroup(s.project, sel))) void reverseClip(sel[0]);
   },
   toggleScopes: () => setPrefs({ showScopes: !usePrefs.getState().showScopes }),
   toolSelect: () => useEditor.setState({ tool: 'select' }),
@@ -163,7 +170,8 @@ export function toggleLoop(): void {
 export function handleKeyDown(e: KeyboardEvent): void {
   const target = e.target as HTMLElement | null;
   if (target?.closest('input:not([type=range]):not([type=checkbox]), textarea, select, [contenteditable=true]')) return;
-  if (useEditor.getState().dialog) return;
+  // A tool window or a question (store/prompt.ts) is open: the timeline waits until it is answered.
+  if (useEditor.getState().dialog || usePrompt.getState().current) return;
   const combo = comboFromEvent(e);
   const id = combo ? commandFor(combo) : null;
   if (!id || !RUN[id]) return;
@@ -266,6 +274,7 @@ export function menus(): MenuDef[] {
       items: () => [
         { label: t('ai.subsTitle'), onClick: () => openDialog('ai-subs') },
         { label: t('ai.bgTitle'), onClick: () => openDialog('ai-bg'), disabled: !hasSel },
+        { label: t('ai.heroTitle'), onClick: () => openDialog('ai-hero') },
         { separator: true },
         {
           label: t('ai.exportSrt'),
@@ -282,6 +291,9 @@ export function menus(): MenuDef[] {
         { label: t('menu.shortcuts'), onClick: () => openDialog('shortcuts') },
         { separator: true },
         { label: t('menu.website'), onClick: () => window.open(SITE_URL) },
+        // The pages open in the interface language.
+        { label: t('menu.forum'), onClick: () => window.open(`${SITE_URL}forum/?lang=${useLang.getState().lang}`) },
+        { label: t('menu.feedback'), onClick: () => window.open(`${SITE_URL}contact/?lang=${useLang.getState().lang}`) },
         { label: t('menu.support'), onClick: () => window.open(`${SITE_URL}#support`) },
         { label: t('upd.check'), onClick: () => void checkUpdatesNow() },
         { label: t('menu.reportBug'), onClick: () => window.open(`${SOURCE_URL}/issues`) },

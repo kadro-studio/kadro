@@ -35,11 +35,26 @@ export interface FilmstripInfo {
   interval: number;
 }
 
+/**
+ * A stretch of a clip whose speed changes evenly (on a log scale) from v0 to
+ * v1: `d` timeline seconds starting `t` seconds after the decoder's first
+ * frame, showing the source from `s` seconds after its first frame.
+ */
+export interface WarpSegment {
+  t: number;
+  d: number;
+  s: number;
+  v0: number;
+  v1: number;
+}
+
 export interface DecoderSpec {
   path: string;
   /** Source time of the first frame, seconds. */
   sourceIn: number;
   speed: number;
+  /** Speed curve: when given, frames follow these segments instead of the constant `speed`. */
+  warp?: WarpSegment[];
   fps: number;
   width: number;
   height: number;
@@ -51,6 +66,12 @@ export interface DecoderSpec {
    * 'rgba': packed 8-bit RGBA (AI models).
    */
   format?: 'yuv420p' | 'yuva420p' | 'rgba';
+  /**
+   * The source's video codec as ffprobe names it (MediaProbe.videoCodec). With 'yuva420p' it picks
+   * the decoder that keeps the alpha plane: libvpx for 'vp9' and 'vp8', ffmpeg's own for the rest.
+   * Missing: a .webm is read as VP9 (as all transparent sources were before), the rest natively.
+   */
+  codec?: string;
 }
 
 /** Bytes per decoded frame for a decoder format. */
@@ -103,13 +124,15 @@ export interface LibraryResult {
   hasMore: boolean;
 }
 
-export type StorageKind = 'cache' | 'library' | 'models';
+export type StorageKind = 'cache' | 'processed' | 'library' | 'models';
 
 export interface StorageInfo {
   /** The app's data folder. */
   root: string;
-  /** Bytes used by thumbnails, waveforms, proxies and processed copies. */
+  /** Bytes in the media cache that Clear removes: thumbnails, filmstrips, waveforms, proxies and temporary files. */
   cache: number;
+  /** Bytes of the processed copies and recordings in the media cache that projects use (nothing makes them again). */
+  processed: number;
   /** Bytes of files downloaded from the online library. */
   library: number;
   /** Bytes of downloaded AI models. */
@@ -189,6 +212,11 @@ export function fadeShape(curve: FadeCurve | undefined, x: number): number {
 /** ffmpeg afade curve names for each shape. */
 export const FFMPEG_FADE: Record<FadeCurve, string> = { fast: 'ipar', linear: 'tri', slow: 'qua', smooth: 'hsin', sharp: 'ihsin' };
 
+/** Fade shape from a file or the renderer: a known name, else undefined (= linear). */
+export function fadeCurveOf(v: unknown): FadeCurve | undefined {
+  return typeof v === 'string' && Object.hasOwn(FFMPEG_FADE, v) ? (v as FadeCurve) : undefined;
+}
+
 export interface AudioSegment {
   path: string;
   /** Source offset and source length, seconds. */
@@ -208,6 +236,14 @@ export interface AudioSegment {
   /** EQ band gains in dB: low shelf 200 Hz, peak 1 kHz, high shelf 4 kHz. */
   eq?: { low: number; mid: number; high: number };
   compressor?: boolean;
+  /**
+   * Speed curve of the clip: the source follows these segments (the curve's
+   * second 0 is source second `sourceIn`) instead of the constant `speed`, and
+   * the sound keeps its pitch. Made into one file before the export starts.
+   */
+  warp?: WarpSegment[];
+  /** Seconds into the curve at which this segment begins (a range export may start inside the clip). */
+  warpFrom?: number;
 }
 
 /** Audio processing constants shared by the preview (Web Audio) and export (ffmpeg). */
@@ -216,12 +252,20 @@ export const AUDIO_FX = {
   midFreq: 1000,
   midQ: 1,
   highFreq: 4000,
+  /** Each EQ band goes from -eqMaxDb to +eqMaxDb (the inspector's range). */
+  eqMaxDb: 12,
   compThresholdDb: -24,
   compRatio: 4,
   compAttack: 0.003,
   compRelease: 0.25,
   compKneeDb: 6,
 } as const;
+
+/** EQ gain (dB) from a file or the renderer: a number (numeric text read as its number), clamped; anything else 0 = flat. */
+export function eqGain(v: unknown): number {
+  const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+  return Number.isFinite(n) ? Math.min(AUDIO_FX.eqMaxDb, Math.max(-AUDIO_FX.eqMaxDb, n)) : 0;
+}
 
 export interface ExportSpec {
   outPath: string;
@@ -239,6 +283,11 @@ export interface ExportSpec {
   /** Layout of frames sent with exportFrame: GPU-packed YUV, or bottom-up RGBA. */
   pixelFormat: 'yuv420p' | 'rgba';
   encoder: EncoderChoice;
+  /**
+   * A name the caller picks for this export: exportCancel(cancelKey) stops it while exportStart
+   * still lays out its sound, before there is a job id to cancel.
+   */
+  cancelKey?: string;
 }
 
 /** Where export time went (milliseconds, summed over all frames). */
@@ -392,6 +441,36 @@ export interface WorkshopItem {
   reportReasons?: string[];
 }
 
+/** A comment under a published work. */
+export interface WorkshopComment {
+  id: number;
+  author: string;
+  /** Written by a moderator. */
+  mod: boolean;
+  content: string;
+  /** ISO time, UTC. */
+  created: string;
+  edited: string | null;
+  /** Written by the signed-in user. */
+  own: boolean;
+  /** 'hidden': only its author and moderators see it. */
+  status: 'publish' | 'hidden';
+  /** Moderators: number of reports. */
+  reports?: number;
+}
+
+export interface WorkshopCommentPage {
+  comments: WorkshopComment[];
+  /** Comments the user may see, and pages of them. */
+  total: number;
+  pages: number;
+  page: number;
+  /** Comments everyone sees. */
+  count: number;
+  /** False while the workshop has comments switched off. */
+  open: boolean;
+}
+
 export interface WorkshopPage {
   items: WorkshopItem[];
   total: number;
@@ -465,14 +544,39 @@ export interface VrApi {
   thumbnail(path: string, kind: MediaKind, duration: number): Promise<string | null>;
   filmstrip(path: string, width: number, height: number, duration: number): Promise<FilmstripInfo | null>;
   waveform(path: string): Promise<Uint8Array | null>;
-  /** PNG of the source frame at `time` (cached). */
+  /**
+   * PNG of the source frame at `time` (cached), in the colours the app shows the video in (no colour
+   * tags) and with its alpha when the video has one.
+   */
   extractFrame(path: string, time: number): Promise<string>;
-  /** Reversed copy of [start, start + duration) of the source (cached). */
+  /**
+   * Whether the picture really lets what is under it show through (a pixel of its first frames is not fully
+   * opaque); false for a file without alpha or one that cannot be read. Asked for GIFs, which probe marks as
+   * transparent whatever they hold.
+   */
+  seesThrough(path: string): Promise<boolean>;
+  /**
+   * Reversed copy of [start, start + duration) of the source (cached). A range running past the end of
+   * the file is cut there, so the copy can be shorter than asked for.
+   */
   reverseRange(path: string, start: number, duration: number, withAudio: boolean): Promise<string>;
-  /** Stabilised copy of a source range (cached); progress is reported under `taskId`. */
+  /** Stabilised copy of a source range (cached); progress is reported under `taskId`, cancelTask stops it. */
   stabilize(path: string, start: number, duration: number, opts: StabilizeOptions, taskId: string): Promise<string>;
-  /** Copy of a file with denoised audio (cached); progress is reported under `taskId`. */
+  /**
+   * Copy of a file with denoised audio (cached), the sound where it was in the file; progress is reported
+   * under `taskId`, cancelTask stops it.
+   */
   denoise(path: string, opts: DenoiseOptions, taskId: string): Promise<string>;
+  /**
+   * Silent slow-motion copy of a source range with `factor` (2, 4 or 8) times as many frames, the new ones
+   * made up from their neighbours ('flow': by following the motion, 'blend': by cross-fading). Cached.
+   */
+  slowMotion(path: string, start: number, duration: number, factor: number, mode: 'flow' | 'blend', taskId: string): Promise<string>;
+  /**
+   * Stops the media task running under `taskId` (stabilisation, smooth slow motion, noise reduction): it
+   * then fails and leaves no file.
+   */
+  cancelTask(taskId: string): Promise<void>;
   measureLoudness(path: string, start: number, duration: number): Promise<Loudness>;
   /** Shot changes in a source range (seconds from start); threshold 0..1. */
   detectScenes(path: string, start: number, duration: number, threshold: number): Promise<number[]>;
@@ -480,14 +584,20 @@ export interface VrApi {
   searchLibrary(q: LibrarySearch): Promise<LibraryResult>;
   /** Downloads a library item into the cache (once); progress under `taskId`. */
   downloadLibraryItem(item: LibraryItem, taskId: string): Promise<string>;
-  /** Mono 16 kHz float samples of a source range (speech recognition). */
+  /** Mono 16 kHz float samples of a source range (speech recognition, the beat search), read as the export reads a clip's sound. */
   readPcm(path: string, start: number, duration: number): Promise<Float32Array>;
   /** Fresh file path in the app's work folder, e.g. for AI results. */
   workPath(name: string): Promise<string>;
+  /** Deletes a temporary file of the work folder once it is read (the sound mix of automatic subtitles); other paths are left alone. */
+  removeWorkFile(path: string): Promise<void>;
   /** On-disk cache for AI model files, keyed by download URL. */
   modelCacheGet(url: string): Promise<Uint8Array | null>;
   modelCachePut(url: string, data: Uint8Array): Promise<void>;
   matteStart(spec: MatteSpec): Promise<string>;
+  /**
+   * Editing proxy of a file the preview cannot play (cached): H.264/AAC, AAC for sound, a VP9 WebM with
+   * its alpha for a video with alpha. A second request while one is made joins it (one transcode).
+   */
   proxy(path: string, kind: MediaKind, duration: number): Promise<string>;
   onProxyProgress(cb: (path: string, progress: number) => void): () => void;
 
@@ -554,6 +664,12 @@ export interface VrApi {
   /** Moderators: approve, reject (with a reason) or dismiss the reports of an item. */
   workshopReview(id: number, action: WorkshopReview, reason?: string): Promise<WorkshopItem>;
   workshopReport(id: number, reason: string): Promise<void>;
+  /** Comments under a work, newest first. */
+  workshopComments(id: number, page: number): Promise<WorkshopCommentPage>;
+  workshopAddComment(id: number, content: string): Promise<WorkshopComment>;
+  /** Removes the signed-in user's own comment (moderators: any). */
+  workshopDeleteComment(commentId: number): Promise<void>;
+  workshopReportComment(commentId: number, reason: string): Promise<void>;
   workshopSignOut(): void;
   /** Stores a login and application password typed by the user. */
   workshopSaveLogin(user: string, password: string): Promise<void>;

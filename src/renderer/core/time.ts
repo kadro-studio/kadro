@@ -1,3 +1,5 @@
+import type { I18nKey } from '../i18n/en';
+
 export const EPS = 1e-6;
 
 export function clamp(v: number, lo: number, hi: number): number {
@@ -62,14 +64,21 @@ export function parseTimecode(text: string, fps: number): number | null {
   return null;
 }
 
-export function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
+/**
+ * A file size: "512 B", "3.2 MB", "45 MB". Given the interface's t (i18n), the units and the
+ * decimal mark are its language's (Ukrainian «3,2 МБ», the words of Preferences > Storage);
+ * without it, English as above.
+ */
+export function formatBytes(n: number, t?: (key: I18nKey, params?: Record<string, string | number>) => string): string {
+  const say = (unit: 'b' | 'kb' | 'mb' | 'gb' | 'tb', x: string) =>
+    t ? t(`storage.${unit}`, { n: x.replace('.', t('storage.decimalMark')) }) : `${x} ${unit === 'b' ? 'B' : unit.toUpperCase()}`;
+  if (n < 1024) return say('b', String(n));
+  const units = ['kb', 'mb', 'gb', 'tb'] as const;
   let v = n / 1024;
   let i = 0;
   while (v >= 1024 && i < units.length - 1) {
     v /= 1024;
     i++;
   }
-  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+  return say(units[i], v.toFixed(v < 10 ? 1 : 0));
 }

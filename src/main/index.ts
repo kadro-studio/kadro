@@ -16,6 +16,7 @@ import * as systemClipboard from './clipboard';
 import * as updates from './updates';
 import * as templates from './templates';
 import * as storage from './storage';
+import { renameRetrying, whileHeld } from './fsretry';
 import { APP_NAME, TITLE_BAR_COLOR, TITLE_BAR_HEIGHT, TITLE_BAR_SYMBOLS } from '../shared/brand';
 import type {
   Appearance,
@@ -134,10 +135,31 @@ function startWorker(role: WorkerRole): void {
   child.on('exit', () => {
     if (workers[role] === child) delete workers[role];
     if (quitting) return;
+    // A worker that died during an export leaves its temp files: once its ffmpegs are gone, they go too.
+    setTimeout(() => void render.sweepTemps(), 2000);
     startWorker(role);
     connectWorker(role);
   });
   workers[role] = child;
+}
+
+// ---------------------------------------------------------------------------
+// Media tasks the interface can stop (stabilisation, smooth slow motion, noise reduction), by the task id it gave.
+
+const mediaTasks = new Map<string, AbortController>();
+
+/** Runs a media task under `id`; it is registered at once, so a later cancel always finds it. */
+function cancellable<T>(id: string, job: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ac = new AbortController();
+  mediaTasks.set(id, ac);
+  return job(ac.signal).finally(() => {
+    if (mediaTasks.get(id) === ac) mediaTasks.delete(id);
+  });
+}
+
+function stopMediaTasks(): void {
+  for (const ac of mediaTasks.values()) ac.abort();
+  mediaTasks.clear();
 }
 
 function createWindow(): void {
@@ -186,6 +208,8 @@ function createWindow(): void {
   win.webContents.on('did-finish-load', () => {
     connectWorker('decode');
     connectWorker('encode');
+    // A reloaded page cannot receive what a task of the old page makes (and could start the same one again).
+    stopMediaTasks();
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -257,8 +281,9 @@ function registerIpc(): void {
   ipcMain.handle('fs:writeText', async (_e, p: string, text: string, backup?: boolean) => {
     const tmp = `${p}.tmp`;
     await fs.promises.writeFile(tmp, text, 'utf8');
-    if (backup && fs.existsSync(p)) await fs.promises.copyFile(p, `${p}.bak`);
-    await fs.promises.rename(tmp, p);
+    // Another program may hold the project open for a moment (antivirus, cloud sync): wait it out.
+    if (backup && fs.existsSync(p)) await whileHeld(() => fs.promises.copyFile(p, `${p}.bak`));
+    await renameRetrying(tmp, p);
   });
   ipcMain.handle('autosave:write', (_e, json: string, meta: AutosaveMeta) => autosave.autosaveWrite(json, meta));
   ipcMain.handle('autosave:read', () => autosave.autosaveRead());
@@ -271,8 +296,10 @@ function registerIpc(): void {
   ipcMain.handle('media:filmstrip', (_e, p: string, w: number, h: number, d: number) => media.filmstrip(p, w, h, d));
   ipcMain.handle('media:waveform', (_e, p: string) => media.waveform(p));
   ipcMain.handle('media:frame', (_e, p: string, time: number) => media.extractFrame(p, time));
+  ipcMain.handle('media:seesThrough', (_e, p: string) => media.seesThrough(p));
   ipcMain.handle('media:pcm', (_e, p: string, start: number, duration: number) => media.readPcm(p, start, duration));
   ipcMain.handle('media:workPath', (_e, name: string) => media.workPath(name));
+  ipcMain.handle('media:removeWorkFile', (_e, p: string) => storage.removeWorkFile(p));
   ipcMain.handle('ai:cacheGet', (_e, url: string) => media.modelCacheGet(url));
   ipcMain.handle('ai:cachePut', (_e, url: string, data: Uint8Array) => media.modelCachePut(url, data));
   ipcMain.handle('export:matteStart', (_e, spec: MatteSpec) => render.matteStart(spec));
@@ -285,9 +312,17 @@ function registerIpc(): void {
     if (!e.sender.isDestroyed()) e.sender.send('media:taskProgress', taskId, progress);
   };
   ipcMain.handle('media:stabilize', (e, p: string, start: number, duration: number, opts: StabilizeOptions, taskId: string) =>
-    media.stabilize(p, start, duration, opts, taskProgress(e, taskId)),
+    cancellable(taskId, (signal) => media.stabilize(p, start, duration, opts, taskProgress(e, taskId), signal)),
   );
-  ipcMain.handle('media:denoise', (e, p: string, opts: DenoiseOptions, taskId: string) => media.denoise(p, opts, taskProgress(e, taskId)));
+  ipcMain.handle('media:denoise', (e, p: string, opts: DenoiseOptions, taskId: string) =>
+    cancellable(taskId, (signal) => media.denoise(p, opts, taskProgress(e, taskId), signal)),
+  );
+  ipcMain.handle('media:slowMotion', (e, p: string, start: number, duration: number, factor: number, mode: 'flow' | 'blend', taskId: string) =>
+    cancellable(taskId, (signal) => media.slowMotion(p, start, duration, factor, mode, taskProgress(e, taskId), signal)),
+  );
+  ipcMain.handle('media:cancelTask', (_e, taskId: string) => {
+    mediaTasks.get(taskId)?.abort();
+  });
   ipcMain.handle('media:loudness', (_e, p: string, start: number, duration: number) => media.measureLoudness(p, start, duration));
   ipcMain.handle('library:search', (_e, q: LibrarySearch) => library.searchLibrary(q));
   ipcMain.handle('library:download', (e, item: LibraryItem, taskId: string) => library.downloadLibraryItem(item, taskProgress(e, taskId)));
@@ -411,6 +446,10 @@ function registerIpc(): void {
   ipcMain.handle('workshop:resend', () => workshop.resendConfirm());
   ipcMain.handle('workshop:review', (_e, id: number, action: WorkshopReview, reason?: string) => workshop.reviewItem(id, action, reason));
   ipcMain.handle('workshop:report', (_e, id: number, reason: string) => workshop.reportItem(id, reason));
+  ipcMain.handle('workshop:comments', (_e, id: number, page: number) => workshop.listComments(id, page));
+  ipcMain.handle('workshop:addComment', (_e, id: number, content: string) => workshop.addComment(id, String(content)));
+  ipcMain.handle('workshop:deleteComment', (_e, id: number) => workshop.deleteComment(id));
+  ipcMain.handle('workshop:reportComment', (_e, id: number, reason: string) => workshop.reportComment(id, String(reason)));
   ipcMain.on('workshop:open', (_e, route: string) => {
     // Pages of our own workshop site only.
     const url = new URL(route, workshop.workshopSite() + '/');
@@ -452,12 +491,16 @@ function migrateLegacyData(): void {
 
 app.whenReady().then(() => {
   migrateLegacyData();
+  // Part files of tool runs (slow motion, stabilise…) that a quit or crash cut short.
+  media.sweepPartFiles();
   Menu.setApplicationMenu(null);
   handleMediaProtocol();
   registerIpc();
   startWorker('decode');
   startWorker('encode');
   createWindow();
+  // Temp files of exports that a quit, crash or power cut interrupted (a killed process cleans nothing up).
+  void render.sweepTemps();
   // Probe GPU encoders in the background so the export dialog has them ready.
   void hwEncoders();
 });
@@ -468,5 +511,6 @@ app.on('will-quit', () => {
   quitting = true;
   for (const w of Object.values(workers)) w?.kill();
   render.killAll();
+  stopMediaTasks();
 });
 app.on('window-all-closed', () => app.quit());

@@ -1,5 +1,5 @@
 import type { LayerPlan } from './scene';
-import type { Clip, MediaAsset } from './types';
+import type { Clip, Crop, MediaAsset } from './types';
 
 export interface Size {
   w: number;
@@ -61,6 +61,60 @@ export function layerBox(plan: LayerPlan, content: Size, frameW: number, frameH:
     w: Math.max(0, (x1 - x0) * plan.scale),
     h: Math.max(0, (y1 - y0) * plan.scale),
     rotation: plan.rotation,
+  };
+}
+
+/**
+ * Texels of transparent margin, on every side, that an effect stack needs to draw `reach` (a
+ * fraction of the picture's width, in every direction) past a w x h picture. Capped so the padded
+ * texture fits the GPU's largest (`maxTex`); 0 when nothing reaches out or there is no room.
+ */
+export function effectMargin(reach: number, w: number, h: number, maxTex: number): number {
+  return reach > 0 ? Math.max(0, Math.min(Math.ceil(reach * w) + 2, Math.floor((maxTex - Math.max(w, h)) / 2))) : 0;
+}
+
+export type Rect4 = [number, number, number, number];
+
+/**
+ * Where a layer goes whose effects drew into a transparent margin of `pad` texels around its
+ * tw x th picture texture (see effectMargin). A side without crop moves out by the margin; a
+ * cropped side stays on its crop line, and the margin is cut there too.
+ * - quad: x0, y0, x1, y1 in project px around the content's centre;
+ * - local: the same corners as fractions of the uncropped, unflipped content (0,0 = top-left);
+ * - pic: those fractions in the picture, flips applied (the unpadded draw's uv);
+ * - uv: the corners in the padded texture; texel: one of its texels.
+ */
+export function paddedRect(
+  content: Size,
+  crop: Crop,
+  flipH: boolean,
+  flipV: boolean,
+  tw: number,
+  th: number,
+  pad: number,
+): { quad: Rect4; local: Rect4; pic: Rect4; uv: Rect4; texel: [number, number] } {
+  const fx = pad / tw;
+  const fy = pad / th;
+  const open = (v: number) => v < 1e-6;
+  const x0 = open(crop.left) ? -content.w / 2 - fx * content.w : -content.w / 2 + crop.left * content.w;
+  const x1 = open(crop.right) ? content.w / 2 + fx * content.w : content.w / 2 - crop.right * content.w;
+  const y0 = open(crop.top) ? -content.h / 2 - fy * content.h : -content.h / 2 + crop.top * content.h;
+  const y1 = open(crop.bottom) ? content.h / 2 + fy * content.h : content.h / 2 - crop.bottom * content.h;
+  const local: Rect4 = [
+    open(crop.left) ? -fx : crop.left,
+    open(crop.top) ? -fy : crop.top,
+    open(crop.right) ? 1 + fx : 1 - crop.right,
+    open(crop.bottom) ? 1 + fy : 1 - crop.bottom,
+  ];
+  const pic: Rect4 = [flipH ? 1 - local[0] : local[0], flipV ? 1 - local[1] : local[1], flipH ? 1 - local[2] : local[2], flipV ? 1 - local[3] : local[3]];
+  const tu = (u: number) => (u * tw + pad) / (tw + 2 * pad);
+  const tv = (v: number) => (v * th + pad) / (th + 2 * pad);
+  return {
+    quad: [x0, y0, x1, y1],
+    local,
+    pic,
+    uv: [tu(pic[0]), tv(pic[1]), tu(pic[2]), tv(pic[3])],
+    texel: [1 / (tw + 2 * pad), 1 / (th + 2 * pad)],
   };
 }
 

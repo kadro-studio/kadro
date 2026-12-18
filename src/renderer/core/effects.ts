@@ -1,4 +1,4 @@
-import { combine, circleWipe, clockWipe, identity, linearWipe, type Modifier } from './modifiers';
+import { boxIris, combine, circleWipe, clockWipe, identity, linearWipe, type Modifier } from './modifiers';
 import type { Adjust, Clip } from './types';
 
 // ---------------------------------------------------------------------------
@@ -54,6 +54,7 @@ export const ANIMATIONS = [
   'none', 'fade', 'slideLeft', 'slideRight', 'slideUp', 'slideDown',
   'zoomIn', 'zoomOut', 'pop', 'spin', 'blur', 'drop',
   'whipLeft', 'whipRight', 'zoomBlur', 'shake', 'flicker', 'swing', 'typewriter',
+  'slam', 'bounce', 'elastic', 'roll', 'rise', 'glitch', 'flash', 'wipe', 'iris',
 ] as const;
 export type AnimationType = (typeof ANIMATIONS)[number];
 
@@ -73,11 +74,62 @@ const bounceOut = (p: number) => {
   return n1 * (p -= 2.625 / d1) * p + 0.984375;
 };
 
+const elasticOut = (p: number) => (p <= 0 ? 0 : p >= 1 ? 1 : Math.pow(2, -10 * p) * Math.sin((p * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1);
+/** Repeatable pseudo-random number 0..1. */
+const noise = (a: number, b = 0) => {
+  const s = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453;
+  return s - Math.floor(s);
+};
+
 export function animationModifier(type: string, rawP: number): Modifier {
   const m = identity();
   const p = Math.min(1, Math.max(0, rawP));
   const e = easeOutCubic(p);
   switch (type) {
+    case 'slam':
+      // Flies in from close up and stops dead, a little too far at first.
+      m.scale = 1 + 1.8 * Math.pow(1 - p, 3) - 0.06 * Math.sin(p * Math.PI) * (1 - p);
+      m.blur = Math.pow(1 - p, 2) * 45;
+      m.opacity = Math.min(1, p * 5);
+      break;
+    case 'bounce':
+      m.scale = Math.max(0.001, bounceOut(p));
+      m.opacity = Math.min(1, p * 5);
+      break;
+    case 'elastic':
+      m.scale = Math.max(0.001, elasticOut(p));
+      m.opacity = Math.min(1, p * 5);
+      break;
+    case 'roll':
+      m.dx = -(1 - e) * 0.45;
+      m.rotation = -(1 - e) * 140;
+      m.opacity = Math.min(1, p * 3);
+      break;
+    case 'rise':
+      m.dy = (1 - e) * 0.14;
+      m.blur = (1 - e) * 40;
+      m.opacity = e;
+      break;
+    case 'glitch': {
+      // Jumps about and blinks in steps before it locks in place.
+      const step = Math.floor(p * 12);
+      const k = p >= 0.92 ? 0 : 1 - p;
+      m.dx = (noise(step, 1) - 0.5) * 0.09 * k;
+      m.dy = (noise(step, 2) - 0.5) * 0.03 * k;
+      m.opacity = p >= 0.92 ? 1 : noise(step, 3) > 0.3 ? Math.min(1, 0.4 + p) : 0.05;
+      break;
+    }
+    case 'flash':
+      m.fade = [1, 1, 1, Math.pow(1 - p, 2)];
+      m.opacity = Math.min(1, p * 8);
+      break;
+    // These two reveal the layer across its own box, wherever it sits and however big it is.
+    case 'wipe':
+      m.boxMask = linearWipe(1, 0, e);
+      break;
+    case 'iris':
+      m.boxMask = boxIris(e);
+      break;
     case 'fade':
       m.opacity = e;
       break;
@@ -170,6 +222,77 @@ export function clipAnimModifier(clip: Clip, local: number): Modifier {
   const remaining = clip.duration - local;
   if (clip.animOut.type !== 'none' && dOut > 0 && remaining < dOut) {
     m = combine(m, animationModifier(clip.animOut.type, Math.max(0, remaining) / dOut));
+  }
+  return m;
+}
+
+// ---------------------------------------------------------------------------
+// Loop animations: they repeat for as long as the clip is shown.
+
+export const LOOPS = ['none', 'pulse', 'punch', 'heartbeat', 'wobble', 'swing', 'float', 'bounce', 'jitter', 'blink', 'spin'] as const;
+export type LoopType = (typeof LOOPS)[number];
+
+/**
+ * Loops whose cycle starts with a jump, a hit: punch (zoom 1.00 to 1.14), heartbeat
+ * (1.00 to 1.08) and blink (opacity 1 to 0.4). A motion-blur sample of such a loop
+ * never crosses a cycle start its frame has not crossed, so the jump stays a cut.
+ * The others are seamless at the cycle start and are sampled at their own moment.
+ */
+export const LOOP_HITS: ReadonlySet<string> = new Set(['punch', 'heartbeat', 'blink']);
+
+/**
+ * A loop animation at `phase` (0..1 through one cycle). `cycle` is the cycle's
+ * number, for moves that differ from cycle to cycle; `amount` scales the move
+ * (1 = as designed). Every loop starts its cycle with its accent, so a loop
+ * that follows the beat hits on the beat.
+ */
+export function loopModifier(type: string, phase: number, cycle: number, amount = 1): Modifier {
+  const m = identity();
+  const p = phase - Math.floor(phase);
+  const a = Math.min(3, Math.max(0, amount));
+  const turn = 2 * Math.PI * p;
+  switch (type) {
+    case 'pulse':
+      // Breathing: largest at the start of the cycle.
+      m.scale = 1 + 0.06 * a * (0.5 + 0.5 * Math.cos(turn));
+      break;
+    case 'punch':
+      // A hit that settles: the zoom of a beat.
+      m.scale = 1 + 0.14 * a * Math.exp(-p * 7);
+      break;
+    case 'heartbeat': {
+      const bump = (c: number) => Math.exp(-(((p - c) / 0.055) ** 2));
+      m.scale = 1 + 0.11 * a * (bump(0.03) + 0.65 * bump(0.24));
+      break;
+    }
+    case 'wobble':
+      m.rotation = 3 * a * Math.sin(turn);
+      break;
+    case 'swing':
+      m.rotation = 7 * a * Math.sin(turn);
+      m.dx = 0.012 * a * Math.sin(turn);
+      break;
+    case 'float':
+      m.dy = -0.014 * a * Math.sin(turn);
+      m.dx = 0.006 * a * Math.sin(2 * turn + 1);
+      break;
+    case 'bounce':
+      m.dy = -0.035 * a * Math.abs(Math.sin(Math.PI * p));
+      break;
+    case 'jitter': {
+      // A new place eight times a cycle.
+      const step = Math.floor(p * 8) + cycle * 8;
+      m.dx = (noise(step, 1) - 0.5) * 0.014 * a;
+      m.dy = (noise(step, 2) - 0.5) * 0.014 * a;
+      m.rotation = (noise(step, 3) - 0.5) * 1.6 * a;
+      break;
+    }
+    case 'blink':
+      m.opacity = 1 - Math.min(0.95, 0.6 * a) * Math.exp(-p * 9);
+      break;
+    case 'spin':
+      m.rotation = 360 * p;
+      break;
   }
   return m;
 }

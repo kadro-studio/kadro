@@ -3,6 +3,7 @@ import { api } from '../api';
 import { mediaUrl } from '../../shared/api';
 import { clipEnd, defaultTextStyle, findClip, makeClip, makeTrack, mediaMap, nextTrackName, projectDuration } from '../core/project';
 import { clipHasAudio } from '../core/scene';
+import { hasCurve, localAtSource } from '../core/speed';
 import { TEXT_PRESETS } from '../core/textPresets';
 import { formatTimecode } from '../core/time';
 import type { Clip } from '../core/types';
@@ -11,7 +12,10 @@ import { runExport } from '../engine/exporter';
 import { t } from '../i18n';
 import { edit, select, useEditor } from '../store/editor';
 import { importFiles } from '../store/media';
-import { updateClip } from '../store/actions';
+import { grabFrozenFrame, placeFrozenFrame, type PictureEdges } from '../store/actions';
+import { asTool, toolFailText } from '../store/readFail';
+import { clipLabel } from '../core/clipNames';
+import { swapClipMedia } from '../core/mediaswap';
 import { matte, transcribe } from './client';
 import { MATTE_MODEL, type AiProgress, type AsrChunk } from './protocol';
 
@@ -84,21 +88,34 @@ export async function autoSubtitles(
   let audio: Float32Array;
   let offset = 0;
   let speed = 1;
+  let curved: Clip | null = null;
   const found = opts.clipId ? findClip(p, opts.clipId) : null;
   if (found && clipHasAudio(found.clip, media) && found.clip.mediaId) {
     const m = media.get(found.clip.mediaId)!;
-    audio = await api.readPcm(m.path, found.clip.in, found.clip.duration * found.clip.speed);
+    // A sound that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+    audio = await asTool(api.readPcm(m.path, found.clip.in, found.clip.duration * found.clip.speed), clipLabel(p, found.clip));
     offset = found.clip.start;
     speed = found.clip.speed;
+    curved = hasCurve(found.clip) ? found.clip : null;
   } else {
     // Whole project: render the audio mix once, then transcribe it.
     const wav = await api.workPath('mix.wav');
-    const r = await runExport({ outPath: wav, format: 'wav', width: 2, height: 2, fps: 30, quality: 'medium' }, () => undefined, { cancelled: false });
-    if (!r.ok) throw new Error(r.error ?? 'mix failed');
-    audio = await api.readPcm(wav, 0, projectDuration(p));
+    try {
+      const r = await runExport({ outPath: wav, format: 'wav', width: 2, height: 2, fps: 30, quality: 'medium' }, () => undefined, { cancelled: false });
+      if (!r.ok) throw new Error(r.error ?? 'mix failed');
+      audio = await api.readPcm(wav, 0, projectDuration(p));
+    } finally {
+      // Read into memory (or failed): the file is of no further use, and a long project's mix is large.
+      await api.removeWorkFile(wav).catch(() => undefined);
+    }
   }
   if (audio.length < 1600) throw new Error(t('ai.noAudio'));
   const chunks = await transcribe(audio, opts.model, opts.language, onProgress);
+  // Along a speed curve each phrase is placed where its words are actually heard.
+  if (curved) {
+    const clip = curved;
+    return placeSubtitles(chunks.map((c) => ({ ...c, start: localAtSource(clip, c.start), end: localAtSource(clip, c.end) })), offset, 1);
+  }
   return placeSubtitles(chunks, offset, speed);
 }
 
@@ -141,6 +158,51 @@ async function loadImagePixels(url: string): Promise<{ data: Uint8ClampedArray; 
 }
 
 /**
+ * Freeze frame with the person cut out: the video under the playhead stops for
+ * `seconds` on a dimmed, blurred frame while the person lifted from that frame
+ * stands in front of it with an outline. `cut` makes the matte (the AI model by
+ * default). Returns false when there is no video under the playhead.
+ */
+export async function freezeCutout(onProgress: (p: AiProgress) => void, seconds = 2, cut: typeof matte = matte): Promise<boolean> {
+  const g = await grabFrozenFrame();
+  if (!g) return false;
+  const { data, width, height, canvas } = await loadImagePixels(mediaUrl(g.still.path));
+  const alpha = await cut(new Uint8Array(data), width, height, MATTE_MODEL.id, onProgress);
+  const ctx = canvas.getContext('2d')!;
+  const px = ctx.getImageData(0, 0, width, height);
+  for (let i = 0; i < alpha.length; i++) px.data[i * 4 + 3] = alpha[i];
+  ctx.putImageData(px, 0, 0);
+  const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/png'));
+  if (!blob) throw new Error('PNG encoding failed');
+  const path = await api.workPath(`${g.media.name.replace(/\.[^.]+$/, '')}-hero.png`);
+  await api.writeBinary(path, new Uint8Array(await blob.arrayBuffer()));
+  const [hero] = await importFiles([path]);
+  if (!hero) throw new Error('Could not read the cut-out picture');
+  placeFrozenFrame(g, seconds, hero, matteEdges(alpha, width, height));
+  return true;
+}
+
+/** Matte value from which a pixel counts as part of the cut-out (the outline draws a line around fainter ones too faint to see). */
+const EDGE_ALPHA = 8;
+
+/**
+ * Sides of the picture the cut-out runs into: a pixel of it on that side's border, or closer to it than
+ * the outline reaches (1% of the width covers the outline's default width), so its line would cross the edge.
+ */
+export function matteEdges(alpha: ArrayLike<number>, width: number, height: number): PictureEdges {
+  const band = Math.min(Math.max(1, Math.ceil(width * 0.01)), width, height);
+  const rows = (y0: number, y1: number) => {
+    for (let y = y0; y < y1; y++) for (let x = 0; x < width; x++) if (alpha[y * width + x] >= EDGE_ALPHA) return true;
+    return false;
+  };
+  const cols = (x0: number, x1: number) => {
+    for (let y = 0; y < height; y++) for (let x = x0; x < x1; x++) if (alpha[y * width + x] >= EDGE_ALPHA) return true;
+    return false;
+  };
+  return { left: cols(0, band), top: rows(0, band), right: cols(width - band, width), bottom: rows(height - band, height) };
+}
+
+/**
  * Removes the background of an image or video clip with an AI matte and
  * replaces the clip's media with a transparent copy (PNG or VP9 WebM).
  */
@@ -151,10 +213,13 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
   if (!found || !m || (found.clip.type !== 'video' && found.clip.type !== 'image')) throw new Error(t('toast.selectClipFirst'));
   const clip = found.clip;
   const base = m.name.replace(/\.[^.]+$/, '');
+  // The clip's file that cannot be read, or its copy that cannot be made: the clip named, why in a few words; what
+  // ffmpeg (or for a picture, the browser) said to the console (AP-beat#3). The AI model's own errors stay as they are.
+  const label = clipLabel(p, clip);
 
   if (clip.type === 'image') {
     const rt = useEditor.getState().runtime[m.id];
-    const { data, width, height, canvas } = await loadImagePixels(mediaUrl(rt?.proxyPath ?? m.path));
+    const { data, width, height, canvas } = await asTool(loadImagePixels(mediaUrl(rt?.proxyPath ?? m.path)), label);
     const alpha = await matte(new Uint8Array(data), width, height, MATTE_MODEL.id, onProgress);
     const ctx = canvas.getContext('2d')!;
     const out = ctx.getImageData(0, 0, width, height);
@@ -165,42 +230,46 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
     const path = await api.workPath(`${base}-nobg.png`);
     await api.writeBinary(path, new Uint8Array(await blob.arrayBuffer()));
     const [asset] = await importFiles([path]);
-    if (asset) updateClip(clipId, (c) => void (c.mediaId = asset.id));
+    if (asset) edit((d) => swapClipMedia(d, clipId, asset.id));
     return;
   }
 
   // Video: matte every source frame at reduced size, then bake it at full resolution.
-  const fps = m.fps || 30;
+  // Media entries come from the project file as they are: a rate that is not a positive number means 30.
+  const fps = Number.isFinite(m.fps) && m.fps > 0 ? m.fps : 30;
   const sourceDuration = clip.duration * clip.speed;
   const scale = Math.min(1, 512 / Math.max(m.width, m.height));
   const mw = Math.max(2, Math.round((m.width * scale) / 2) * 2);
   const mh = Math.max(2, Math.round((m.height * scale) / 2) * 2);
   const total = Math.max(1, Math.round(sourceDuration * fps));
   const out = await api.workPath(`${base}-nobg.webm`);
-  const dec = await mediaWorker.decoderOpen({ path: m.path, sourceIn: clip.in, speed: 1, fps, width: mw, height: mh, duration: sourceDuration, format: 'rgba' });
-  const job = await mediaWorker.matteStart({
-    source: m.path,
-    sourceIn: clip.in,
-    duration: sourceDuration,
-    fps,
-    matteWidth: mw,
-    matteHeight: mh,
-    withAudio: m.hasAudio,
-    outPath: out,
-  });
+  const dec = await asTool(mediaWorker.decoderOpen({ path: m.path, sourceIn: clip.in, speed: 1, fps, width: mw, height: mh, duration: sourceDuration, format: 'rgba' }), label);
+  const job = await asTool(
+    mediaWorker.matteStart({
+      source: m.path,
+      sourceIn: clip.in,
+      duration: sourceDuration,
+      fps,
+      matteWidth: mw,
+      matteHeight: mh,
+      withAudio: m.hasAudio,
+      outPath: out,
+    }),
+    label,
+  );
   try {
     let last: Uint8Array | null = null;
     for (let k = 0; k < total; k++) {
       if (cancel.cancelled) throw new Error('cancelled');
-      const frame = await mediaWorker.decoderRead(dec);
+      const frame = await asTool(mediaWorker.decoderRead(dec), label);
       const alpha: Uint8Array | null = frame ? await matte(frame, mw, mh, MATTE_MODEL.id, onProgress) : last;
       if (!alpha) break;
       last = alpha;
-      await mediaWorker.exportFrame(job, alpha.slice());
+      await asTool(mediaWorker.exportFrame(job, alpha.slice()), label);
       onProgress({ stage: 'frames', progress: (k + 1) / total, file: `${formatTimecode(k / fps, fps)}` });
     }
-    const r = await mediaWorker.exportFinish(job);
-    if (!r.ok) throw new Error(r.error ?? 'Encoding failed');
+    const r = await asTool(mediaWorker.exportFinish(job), label);
+    if (!r.ok) throw new Error(toolFailText(r.error ?? 'Encoding failed', label));
   } catch (e) {
     await mediaWorker.exportCancel(job);
     throw e;
@@ -208,10 +277,8 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
     await mediaWorker.decoderClose(dec);
   }
   const [asset] = await importFiles([out]);
-  if (asset) {
-    updateClip(clipId, (c) => {
-      c.mediaId = asset.id;
-      c.in = 0;
-    });
-  }
+  // The copy holds the clip's stretch of the file from its start, sound included: it takes over the
+  // beat settings of the file it replaces, the grid moved with it (one undo step).
+  const timing = { offset: clip.in, length: sourceDuration };
+  if (asset) edit((d) => swapClipMedia(d, clipId, asset.id, (c) => void (c.in = 0), timing));
 }

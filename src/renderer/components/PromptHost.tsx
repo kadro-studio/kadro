@@ -7,13 +7,13 @@ const ICONS: Record<string, IconName> = { warning: 'alert', danger: 'alert', que
 /** Renders the current in-app question (see store/prompt.ts). */
 export function PromptHost() {
   const p = usePrompt((s) => s.current);
-  const primary = useRef<HTMLButtonElement>(null);
+  const focused = useRef<HTMLButtonElement>(null);
   const [text, setText] = useState('');
 
   useEffect(() => {
     if (!p) return;
     setText(p.input?.value ?? '');
-    if (!p.input) primary.current?.focus();
+    if (!p.input) focused.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -27,6 +27,8 @@ export function PromptHost() {
   if (!p) return null;
   const icon = p.icon ?? 'question';
   const main = p.buttons.find((b) => b.kind === 'primary') ?? p.buttons[p.buttons.length - 1];
+  // Space and Enter press the focused button: the one the question names, else the main one.
+  const first = p.buttons.find((b) => b.id === p.focus) ?? main;
   return (
     <div className="modal-backdrop prompt-backdrop" onPointerDown={(e) => e.target === e.currentTarget && answer(p.cancelId)}>
       <div className="prompt-card" role="alertdialog" aria-labelledby="prompt-title">
@@ -54,7 +56,7 @@ export function PromptHost() {
           {p.buttons.map((b) => (
             <button
               key={b.id}
-              ref={b === main ? primary : undefined}
+              ref={b === first ? focused : undefined}
               className={`btn ${b.kind === 'primary' ? 'primary' : b.kind === 'danger' ? 'danger' : ''}`}
               onClick={() => answer(b.id, text)}
             >

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { contentSize, layerBox, pointInBox } from '../core/geometry';
 import { setPropAt, propValue } from '../core/keyframes';
 import { findClip, mediaMap, projectDuration } from '../core/project';
@@ -12,6 +13,7 @@ import { commitPreview, previewEdit, select, toast, useEditor } from '../store/e
 import { setPrefs, usePrefs } from '../store/prefs';
 import { saveSnapshot, toggleLoop } from '../commands';
 import { openDialog, openProjectFile } from '../store/actions';
+import { MenuItems, type MenuEntry } from '../ui/ContextMenu';
 import { Icon } from '../ui/Icon';
 import { IconButton } from '../ui/controls';
 import { LevelMeter, ScopesPanel } from './Scopes';
@@ -299,12 +301,27 @@ function Transport({ stageRef }: { stageRef: React.RefObject<HTMLDivElement | nu
   const simple = usePrefs((p) => p.simpleMode);
   const loop = usePrefs((p) => p.loopPlayback);
   usePrefs((p) => p.keymap);
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void stageRef.current?.requestFullscreen();
+  };
+  // The four buttons at the right end, as menu items: on a narrow preview panel (below 680 px) the bar
+  // shows «…» instead of them; below 760 px it hides the duration and the level meter (styles.css, the
+  // container queries under .transport). Wider, the bar is as it always was and «…» is not shown.
+  const more: MenuEntry[] = [
+    { label: t('preview.useProxies'), checked: useProxies, onClick: () => setPrefs({ useProxies: !usePrefs.getState().useProxies }) },
+    ...(simple
+      ? []
+      : [{ label: t('preview.scopes'), shortcut: shortcutLabel('toggleScopes') || undefined, checked: showScopes, onClick: () => setPrefs({ showScopes: !usePrefs.getState().showScopes }) }]),
+    { label: t('menu.snapshot'), shortcut: shortcutLabel('snapshot') || undefined, onClick: () => void saveSnapshot() },
+    { label: t('preview.fullscreen'), onClick: toggleFullscreen },
+  ];
 
   return (
     <div className="transport">
       <div className="transport-left">
         <TimecodeInput />
-        <span className="timecode dim">/ {formatTimecode(duration, fps)}</span>
+        <span className="timecode dim transport-duration">/ {formatTimecode(duration, fps)}</span>
         <LevelMeter />
       </div>
       <div className="transport-center">
@@ -328,20 +345,167 @@ function Transport({ stageRef }: { stageRef: React.RefObject<HTMLDivElement | nu
           <option value={0.5}>{t('preview.half')}</option>
           <option value={0.25}>{t('preview.quarter')}</option>
         </select>
-        <IconButton icon="speed" title={t('preview.useProxies')} active={useProxies} onClick={() => setPrefs({ useProxies: !useProxies })} />
+        <IconButton icon="speed" className="transport-extra" title={t('preview.useProxies')} active={useProxies} onClick={() => setPrefs({ useProxies: !useProxies })} />
         {!simple && (
-          <IconButton icon="scopes" title={withShortcut(t('preview.scopes'), 'toggleScopes')} active={showScopes} onClick={() => setPrefs({ showScopes: !showScopes })} />
+          <IconButton
+            icon="scopes"
+            className="transport-extra"
+            title={withShortcut(t('preview.scopes'), 'toggleScopes')}
+            active={showScopes}
+            onClick={() => setPrefs({ showScopes: !showScopes })}
+          />
         )}
-        <IconButton icon="camera" title={withShortcut(t('menu.snapshot'), 'snapshot')} onClick={() => void saveSnapshot()} />
-        <IconButton
-          icon="fullscreen"
-          title={t('preview.fullscreen')}
-          onClick={() => {
-            if (document.fullscreenElement) void document.exitFullscreen();
-            else void stageRef.current?.requestFullscreen();
-          }}
-        />
+        <IconButton icon="camera" className="transport-extra" title={withShortcut(t('menu.snapshot'), 'snapshot')} onClick={() => void saveSnapshot()} />
+        <IconButton icon="fullscreen" className="transport-extra" title={t('preview.fullscreen')} onClick={toggleFullscreen} />
+        <TransportMenu items={more} />
       </div>
     </div>
+  );
+}
+
+/**
+ * «…» at the right end of the bar, shown in place of the buttons before it when the preview panel is
+ * narrow (styles.css). Used like the app's other menus. Opened with the mouse, the focus stays on «…»
+ * (as with the File and Edit menus), so Space still plays and pauses, Enter closes the menu again and
+ * ↓ or ↑ go into it. Opened with the keys (Enter or ↓ on «…», ↑: at the last item), an item has the
+ * focus: ↑ ↓ Home End move, Enter or Space chooses one. A press of the mouse never moves the focus
+ * into the menu, so an item has it only from the keys and is then highlighted; while the keys are in
+ * use, the item under the pointer takes the focus. Esc, a click elsewhere or leaving the window closes
+ * the menu, and Tab leaves it. It is drawn in <body>, so a narrow or short preview panel never cuts it off.
+ */
+function TransportMenu({ items }: { items: MenuEntry[] }) {
+  const t = useT();
+  // Open, and where the focus goes: the first or the last item (opened with the keys), or it stays on
+  // «…» (opened with the mouse).
+  const [open, setOpen] = useState<'first' | 'last' | 'button' | null>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const label = t('preview.more');
+  const entries = () => [...(menu.current?.querySelectorAll<HTMLButtonElement>('.menu-item:not(:disabled)') ?? [])];
+  /** Focuses item j, counted round (-1: the last). */
+  const focusItem = (j: number) => {
+    const list = entries();
+    list[(j + list.length) % list.length]?.focus({ preventScroll: true });
+  };
+  const close = (refocus: boolean) => {
+    setOpen(null);
+    setPos(null);
+    if (refocus) button.current?.focus({ preventScroll: true });
+  };
+
+  // Above «…» with its right edge on the button's (below it when there is no room above), inside the
+  // window. Measured by its layout size (offsetWidth/Height): getBoundingClientRect would include the
+  // 99 % scale its pop-in animation (styles.css) has at this moment.
+  useLayoutEffect(() => {
+    if (!open || !menu.current || !button.current) return;
+    const b = button.current.getBoundingClientRect();
+    const w = menu.current.offsetWidth;
+    const h = menu.current.offsetHeight;
+    const left = Math.max(8, Math.min(b.right - w, window.innerWidth - w - 8));
+    const above = b.top - 6 - h;
+    setPos({ left, top: above >= 8 ? above : Math.max(8, Math.min(b.bottom + 6, window.innerHeight - h - 8)) });
+    if (open !== 'button') focusItem(open === 'last' ? -1 : 0);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (!menu.current?.contains(target) && !button.current?.contains(target)) close(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+    };
+    const gone = () => close(false);
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', gone);
+    window.addEventListener('resize', gone);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', gone);
+      window.removeEventListener('resize', gone);
+    };
+  }, [open]);
+
+  // Keys inside the menu stay there: the timeline's shortcuts (Space plays, ← → step) do not run.
+  const onMenuKey = (e: React.KeyboardEvent) => {
+    if (e.key === 'Tab') {
+      // The focus goes back to «…», and Tab moves on from there as if the menu were not open.
+      close(true);
+      return;
+    }
+    // Only an item can have the focus here, and only from the keys (see onMouseDown below).
+    const list = entries();
+    const i = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') focusItem(i + 1);
+    else if (e.key === 'ArrowUp') focusItem(i < 0 ? -1 : i - 1);
+    else if (e.key === 'Home') focusItem(0);
+    else if (e.key === 'End') focusItem(-1);
+    else if (e.key === 'Enter' || e.key === ' ') list[i]?.click();
+    else if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  // While the keys are in use (an item has the focus), the item under the pointer takes it: the item
+  // highlighted is the one Enter chooses. Opened with the mouse, the focus stays on «…».
+  const onMenuPointerMove = (e: React.PointerEvent) => {
+    const item = (e.target as Element).closest<HTMLButtonElement>('.menu-item');
+    if (item && !item.disabled && item !== document.activeElement && menu.current?.contains(document.activeElement)) item.focus({ preventScroll: true });
+  };
+
+  return (
+    <>
+      <button
+        ref={button}
+        className={`icon-btn transport-more ${open ? 'active' : ''}`}
+        title={label}
+        aria-label={label}
+        aria-haspopup="true"
+        aria-expanded={!!open}
+        // A click of the mouse leaves the focus on «…»; a click from the keys (Space, where it is not
+        // the key that plays) puts it on the first item.
+        onClick={(e) => (open ? close(false) : setOpen(e.detail === 0 ? 'first' : 'button'))}
+        onKeyDown={(e) => {
+          // Tab away from «…» closes its menu, as Tab in the menu does.
+          if (e.key === 'Tab') {
+            if (open) close(false);
+            return;
+          }
+          // Not Space: on «…», as on every other button of the bar, it plays and pauses (commands.ts).
+          const how = e.key === 'ArrowUp' ? 'last' : e.key === 'ArrowDown' || e.key === 'Enter' ? 'first' : null;
+          if (!how) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (!open) setOpen(how);
+          // Open with the focus here (opened with the mouse): Enter closes it, as a click does; ↓ ↑ go in.
+          else if (e.key === 'Enter') close(true);
+          else focusItem(how === 'last' ? -1 : 0);
+        }}
+      >
+        <Icon name="more" size={18} />
+      </button>
+      {open &&
+        createPortal(
+          <div
+            ref={menu}
+            className="menu-dropdown transport-menu"
+            style={pos ?? { left: -9999, top: -9999 }}
+            onKeyDown={onMenuKey}
+            // A press of the mouse leaves the focus where it is: no item takes it unseen (a click still chooses).
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerMove={onMenuPointerMove}
+          >
+            <MenuItems items={items} onDone={() => close(true)} />
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }

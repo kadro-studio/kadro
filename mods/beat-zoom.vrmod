@@ -2,6 +2,7 @@
   "format": 1,
   "id": "kadro.beat-zoom",
   "kind": "effect",
+  "moves": true,
   "name": "Beat zoom",
   "nameRu": "Удар в ритм",
   "nameUk": "Удар у ритм",

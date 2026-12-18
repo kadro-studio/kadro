@@ -9,8 +9,10 @@ import { create } from 'zustand';
 import type { MediaProbe } from '../../shared/api';
 import { APP_NAME } from '../../shared/brand';
 import { api } from '../api';
-import { emptySlot, normalizeProject, projectDuration } from '../core/project';
-import type { Clip, MediaAsset, Project } from '../core/types';
+import { trimEndTo, trimStartTo } from '../core/edit';
+import { clipEnd, emptySlot, mediaMap, normalizeProject, projectDuration } from '../core/project';
+import { localAtSource, smoothOf } from '../core/speed';
+import type { Clip, MediaAsset, Project, SmoothSource } from '../core/types';
 import { clearWaveforms } from '../engine/waveforms';
 import { t } from '../i18n';
 import { confirmDiscard, openDialog } from './actions';
@@ -18,6 +20,7 @@ import { edit, loadProject, toast, useEditor } from './editor';
 import { registerProjectFx, withEmbeddedFx } from './fxProject';
 import { reloadLuts } from './luts';
 import { analyzeMedia, assetFromProbe, errText } from './media';
+import { readFailReason } from './readFail';
 import { confirmAction } from './prompt';
 
 export interface TemplateLut {
@@ -54,10 +57,43 @@ function slotName(kind: MediaAsset['kind'], n: number): string {
   return t(kind === 'audio' ? 'tpl.slotAudio' : 'tpl.slotClip', { n });
 }
 
+/**
+ * Where the frames of a smooth slow-motion copy come from (MediaAsset.smoothOf), when that file is in the
+ * project and is no such copy itself: moment t of media `id` shows moment `from + t / k` of it. A copy of
+ * a copy records the first one's source, so one step is enough; anything else gives null.
+ */
+function smoothSource(media: Map<string, MediaAsset>, id: string): SmoothSource | null {
+  const s = media.get(id)?.smoothOf;
+  const source = s && s.media !== id ? media.get(s.media) : undefined;
+  return s && source && !source.smoothOf ? s : null;
+}
+
 /** Turns a project into template data: used media become slots, the rest is kept. */
 export async function makeTemplateData(source: Project): Promise<TemplateData> {
   const p = structuredClone(withEmbeddedFx(source));
   const { width: W, height: H } = p.settings;
+  // A slot will hold ordinary footage. A clip that plays a smooth copy plays its source file instead, the
+  // same moments at the speed they have there, so the picture shares that file's slot with its own sound
+  // (smoothSlowMotion leaves the sound on the source). A smoothed clip whose file keeps no such record (a
+  // copy another tool made of the copy) gets the speed and offset it has in its original, in a slot of its own.
+  const media = mediaMap(p);
+  for (const tr of p.tracks) {
+    for (const c of tr.clips) {
+      const src = c.mediaId ? smoothSource(media, c.mediaId) : null;
+      if (src) {
+        c.mediaId = src.media;
+        c.in = src.from + c.in / src.k;
+        c.speed /= src.k;
+      } else {
+        const k = smoothOf(c);
+        if (k !== 1) {
+          c.speed /= k;
+          c.in /= k;
+        }
+      }
+      delete c.smoothFactor;
+    }
+  }
   // Slots are numbered by first use: pictures first, then sound.
   const firstUse = new Map<string, number>();
   const earliest = new Map<string, number>();
@@ -137,8 +173,12 @@ export function parseTemplateData(raw: unknown): TemplateData {
   const media = Array.isArray(d.project.media) ? d.project.media : [];
   const slotted = media
     .filter((m) => m && typeof m.id === 'string')
-    .map((m, i) => ({ ...m, path: '', size: 0, credit: undefined, hasAudio: false, slot: { index: Number(m.slot?.index) || i + 1 } }));
+    // An empty slot has no music of its own yet, so no beats either (nor a removed beat), and it is no
+    // smooth slow-motion copy: the user's footage goes there.
+    .map((m, i) => ({ ...m, path: '', size: 0, credit: undefined, beats: undefined, beatsOff: undefined, smoothOf: undefined, hasAudio: false, slot: { index: Number(m.slot?.index) || i + 1 } }));
   const project = normalizeProject({ ...d.project, media: slotted });
+  // A slot holds ordinary footage, never a smooth copy with extra frames.
+  for (const tr of project.tracks) for (const c of tr.clips) delete c.smoothFactor;
   const luts = (Array.isArray(d.luts) ? d.luts : []).filter(
     (l): l is TemplateLut => !!l && typeof l.path === 'string' && typeof l.cube === 'string' && /LUT_3D_SIZE/i.test(l.cube),
   );
@@ -214,12 +254,18 @@ export async function startFromTemplate(entry: TemplateEntry): Promise<void> {
   openDialog(project.media.length ? 'fillTemplate' : null);
 }
 
-/** Fits a clip to new media: keep its place, slow down footage that is too short, cut sound that is. */
+/**
+ * Fits a clip to new media: keep its place, slow down footage that is too short, cut music that is.
+ * Every picture is fitted on its own, so layers of the same footage stay alike. fillSlot passes sound here
+ * only when it is music (see pictureOf): a picture's own sound follows its picture instead (followPicture).
+ */
 function fitClip(c: Clip, m: MediaAsset): void {
   if (c.type !== 'audio') c.type = m.kind === 'image' ? 'image' : 'video';
   if (m.kind === 'image') {
+    // A still has no time axis: its in point, speed and speed curve go.
     c.in = 0;
     c.speed = 1;
+    delete c.speedCurve;
     return;
   }
   const need = c.duration * c.speed;
@@ -234,6 +280,67 @@ function fitClip(c: Clip, m: MediaAsset): void {
   }
 }
 
+/**
+ * The picture whose own sound `sound` is: a clip of the same slot linked to it over the same stretch of the
+ * timeline (else the linked one it overlaps most), as a video's sound split off onto an audio track. None
+ * for music: sound with no linked picture of its slot playing with it.
+ */
+function pictureOf(sound: Clip, pictures: Clip[], tol: number): Clip | undefined {
+  if (!sound.link) return undefined;
+  let best: Clip | undefined;
+  let most = tol;
+  for (const v of pictures) {
+    if (v.link !== sound.link) continue;
+    if (Math.abs(v.start - sound.start) <= tol && Math.abs(clipEnd(v) - clipEnd(sound)) <= tol) return v;
+    const overlap = Math.min(clipEnd(v), clipEnd(sound)) - Math.max(v.start, sound.start);
+    if (overlap > most) {
+      most = overlap;
+      best = v;
+    }
+  }
+  return best;
+}
+
+/**
+ * Gives a picture's own sound the timing fitClip gave the picture (`was`: the picture's in point and speed
+ * before), so the two stay in step. A sound that played from the same moment at the same pace (a video's
+ * sound as it was split off, an L cut, a sound moved along the timeline with Alt) gets the picture's in
+ * point and speed; any other (a J cut, a slipped sound) gets the same shift and change of pace of the
+ * footage. It is never cut like music: only the part of a lead, tail or slip that would read before the
+ * start of the file or past `end` (the end of the file, or of what the picture reads when even 0.25× leaves
+ * it running past that) is trimmed off. A sound that would keep nothing that way (slipped far from its
+ * picture) plays from the picture's in point at its speed instead.
+ */
+function followPicture(c: Clip, v: Clip, was: { in: number; speed: number }, end: number, tol: number): void {
+  if (!(was.speed > 0) || (Math.abs(c.in - was.in) <= 1e-6 && Math.abs(c.speed - was.speed) <= 1e-9 * was.speed)) {
+    c.in = v.in;
+    c.speed = v.speed;
+  } else {
+    const r = v.speed / was.speed;
+    c.in = v.in + (c.in - was.in) * r;
+    c.speed *= r;
+  }
+  if (keepWithin(c, end, tol)) return;
+  c.in = v.in;
+  c.speed = v.speed;
+  keepWithin(c, end, tol);
+}
+
+/**
+ * Trims off the part of a sound that would read before the start of its file or past `end`, as a trim by
+ * hand does (a speed curve is cut along, so what is left plays the same moments). False, and the clip left
+ * as it is, when no more than `tol` seconds would be left.
+ */
+function keepWithin(c: Clip, end: number, tol: number): boolean {
+  const from = c.in < -1e-9 ? c.start + localAtSource(c, -c.in) : c.start;
+  const to = c.in + c.duration * c.speed > end + 1e-9 ? c.start + localAtSource(c, end - c.in) : clipEnd(c);
+  if (!(to - from > tol)) return false;
+  if (to < clipEnd(c)) trimEndTo(c, to);
+  if (from > c.start) trimStartTo(c, from);
+  c.in = Math.max(0, c.in);
+  return true;
+}
+
 /** Puts a file into a slot (or replaces the file already in it). */
 export async function fillSlot(slotId: string, path: string): Promise<boolean> {
   const slot = useEditor.getState().project.media.find((m) => m.id === slotId);
@@ -242,7 +349,9 @@ export async function fillSlot(slotId: string, path: string): Promise<boolean> {
   try {
     info = await api.probe(path);
   } catch (e) {
-    toast(t('toast.importFailed', { name: path.split(/[\\/]/).pop() ?? path, err: errText(e) }), 'error');
+    // Why in a few words; ffprobe's lines to the console (AP-beat#3, round 2e).
+    const name = path.split(/[\\/]/).pop() ?? path;
+    toast(t('toast.importFailed', { name, err: readFailReason(e, `could not import ${name}`) }), 'error');
     return false;
   }
   const asset: MediaAsset = { ...assetFromProbe(info, path), id: slotId, slot: slot.slot };
@@ -259,13 +368,26 @@ export async function fillSlot(slotId: string, path: string): Promise<boolean> {
     if (i < 0) return;
     // The slot keeps its number and name, so it can be found and replaced later.
     d.media[i] = { ...asset, name: `${slot.name.split(' · ')[0]} · ${asset.name}` };
-    for (const tr of d.tracks) {
-      for (const c of tr.clips) {
-        if (c.mediaId !== slotId) continue;
-        fitClip(c, asset);
-        c.name = asset.name;
-      }
+    const clips = d.tracks.flatMap((tr) => tr.clips.filter((c) => c.mediaId === slotId));
+    // Pictures first, each on its own as before: the sound of a video split off onto an audio track then
+    // follows its picture (slowed with it when the footage is too short), while music is cut, not slowed.
+    // A photo has no time axis: every clip of its slot, sound included, gets in 0 and speed 1.
+    const pictures = clips.filter((c) => c.type !== 'audio');
+    const tol = 0.5 / d.settings.fps;
+    const own = new Map<string, Clip>();
+    for (const c of clips) {
+      const v = c.type === 'audio' && asset.kind !== 'image' ? pictureOf(c, pictures, tol) : undefined;
+      if (v) own.set(c.id, v);
     }
+    const was = new Map(pictures.map((c) => [c.id, { in: c.in, speed: c.speed }]));
+    for (const v of pictures) fitClip(v, asset);
+    for (const c of clips) {
+      if (c.type !== 'audio') continue;
+      const v = own.get(c.id);
+      if (v) followPicture(c, v, was.get(v.id)!, Math.max(asset.duration, v.in + v.duration * v.speed), tol);
+      else fitClip(c, asset);
+    }
+    for (const c of clips) c.name = asset.name;
   });
   void analyzeMedia(asset, info);
   return true;

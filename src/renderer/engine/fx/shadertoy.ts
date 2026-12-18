@@ -15,6 +15,8 @@ export interface ShadertoyResult {
 const RESERVED = [
   'rand', 'luma', 'src', 'time', 'ratio', 'colorA', 'colorB', 'progress', 'fromColor', 'toColor',
   'effect', 'generate', 'transition', 'outColor', 'v_uv',
+  // An effect pass with a margin (after an outline, see engine/gl.ts fxSource).
+  'kd_padUv', 'kd_padKeep', 'kd_padSrc', 'kd_padDst', 'kd_padPx',
 ];
 
 const UNIFORMS = `vec3 iResolution;

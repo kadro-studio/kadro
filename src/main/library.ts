@@ -7,6 +7,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { LibraryItem, LibraryKind, LibraryResult, LibrarySearch, ShadertoyShader } from '../shared/api';
+import { renameRetrying } from './fsretry';
 
 const UA = 'Kadro/0.1 (free open-source video editor)';
 const PAGE = 24;
@@ -339,7 +340,7 @@ export async function downloadLibraryItem(item: LibraryItem, onProgress: (p: num
   });
   try {
     await pipeline(Readable.fromWeb(r.body.pipeThrough(counter) as import('node:stream/web').ReadableStream), fs.createWriteStream(tmp));
-    await fs.promises.rename(tmp, out);
+    await renameRetrying(tmp, out);
   } catch (e) {
     await fs.promises.unlink(tmp).catch(() => undefined);
     throw e;

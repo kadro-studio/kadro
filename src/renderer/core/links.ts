@@ -3,6 +3,7 @@
 // insert edits push every track that holds a partner so the pair keeps in sync.
 import { clipEnd, findClip, uid } from './project';
 import { openGap, splitClip } from './edit';
+import { smoothOf } from './speed';
 import { EPS } from './time';
 import type { Clip, Project, Track } from './types';
 
@@ -35,6 +36,21 @@ export function edgePartners(p: Project, clip: Clip, side: 'l' | 'r'): { clip: C
   const edge = side === 'l' ? clip.start : clipEnd(clip);
   const tol = 0.5 / p.settings.fps;
   return partnersOf(p, clip).filter((x) => Math.abs((side === 'l' ? x.clip.start : clipEnd(x.clip)) - edge) <= tol);
+}
+
+/**
+ * Speed of `member` relative to `main` when the two change speed together. A
+ * smoothed picture and a partner over the same stretch keep their own ratio
+ * (its sound runs slower than the copy the picture plays). Every other linked
+ * clip gets the same speed as the viewer sees it, as linked clips always did: a
+ * sound or music linked by hand at another speed, pieces of a 0.4 speed ramp.
+ * Exactly 1 when the two are equal.
+ */
+export function speedRatio(main: Clip, member: Clip, tol: number): number {
+  const same = Math.abs(member.start - main.start) < tol && Math.abs(clipEnd(member) - clipEnd(main)) < tol;
+  const smoothed = smoothOf(member) > 1 || smoothOf(main) > 1;
+  const r = same && smoothed ? member.speed / main.speed : smoothOf(member) / smoothOf(main);
+  return Number.isFinite(r) && r > 0 && Math.abs(r - 1) > 1e-6 ? r : 1;
 }
 
 /** True when every id belongs to one link group (so the inspector can show the first). */

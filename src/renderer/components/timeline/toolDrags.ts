@@ -1,11 +1,16 @@
 // Pointer gestures for the advanced timeline tools: ripple and roll trims on
 // clip edges, slip and slide on clip bodies. Each gesture previews live and
 // becomes a single undo step on release. Linked partners (a video's sound)
-// get the same edit on their own tracks, so the pair stays in sync.
+// get the same edit on their own tracks, so the pair stays in sync. A clip may
+// play as much of its file as usableDuration allows it (a smoothed picture: k ×
+// the range of its copy, as the select tool's trims and speed edits allow), and
+// the place where a gesture starts is always allowed: a clip that already asks
+// for more than its file has does not jump on a mere click.
 import type { Draft } from 'immer';
-import { rippleTrimEnd, rippleTrimStart, rollEdit, slideClip, slipClip } from '../../core/edit';
+import { rippleTrimEnd, rippleTrimStart, rollEdit, slideClip, slipClip, usableDuration, usableMedia } from '../../core/edit';
 import { edgePartners, partnersOf } from '../../core/links';
 import { adjacentAfter, adjacentBefore, clipEnd, findClip, isTimeBased, maxClipDuration } from '../../core/project';
+import { headRoom } from '../../core/speed';
 import { clamp, EPS, snapToFrame } from '../../core/time';
 import type { Clip, MediaAsset, Project, Track } from '../../core/types';
 import { commitPreview, previewEdit, useEditor } from '../../store/editor';
@@ -74,8 +79,9 @@ export function startRipple(e: PointerEvent | React.PointerEvent, clipId: string
       let end = clipEnd(clip) + dt;
       let at: number | null = null;
       if (!ev.altKey) ({ time: end, at } = ctx.snap(end, exclude));
-      const longest = Math.min(...all.map((c) => c.start + maxClipDuration(c, c.mediaId ? ctx.media.get(c.mediaId) : undefined)));
-      end = clamp(snapToFrame(end, fps), clip.start + minLen, longest);
+      const longest = Math.min(...all.map((c) => c.start + maxClipDuration(c, usableMedia(c.mediaId ? ctx.media.get(c.mediaId) : undefined, c))));
+      // An outward drag never shortens the clip.
+      end = clamp(snapToFrame(end, fps), clip.start + minLen, Math.max(longest, clipEnd(clip)));
       previewEdit((d) => {
         for (const c of all) {
           const tr = trackOf(d, c.id);
@@ -85,7 +91,7 @@ export function startRipple(e: PointerEvent | React.PointerEvent, clipId: string
       return at;
     }
     // The head stays in place: dragging right drops content from the start.
-    const lo = Math.max(...all.map((c) => (isTimeBased(c) ? -c.in / c.speed : -c.start)));
+    const lo = Math.max(...all.map((c) => (isTimeBased(c) ? -headRoom(c) : -c.start)));
     const delta = clamp(snapToFrame(dt, fps), lo, clip.duration - minLen);
     previewEdit((d) => {
       for (const c of all) {
@@ -117,10 +123,13 @@ export function startRoll(e: PointerEvent | React.PointerEvent, clipId: string, 
   let lo = -Infinity;
   let hi = Infinity;
   for (const q of pairs) {
-    const mL = q.left.mediaId ? ctx.media.get(q.left.mediaId) : undefined;
-    lo = Math.max(lo, q.left.start + minLen, isTimeBased(q.right) ? q.right.start - q.right.in / q.right.speed : -Infinity);
+    const mL = usableMedia(q.left.mediaId ? ctx.media.get(q.left.mediaId) : undefined, q.left);
+    lo = Math.max(lo, q.left.start + minLen, isTimeBased(q.right) ? q.right.start - headRoom(q.right) : -Infinity);
     hi = Math.min(hi, clipEnd(q.right) - minLen, isTimeBased(q.left) ? q.left.start + maxClipDuration(q.left, mL) : Infinity);
   }
+  // The cut where it is stays allowed.
+  lo = Math.min(lo, right.start);
+  hi = Math.max(hi, right.start);
   const exclude = new Set(pairs.flatMap((q) => [q.left.id, q.right.id]));
   runDrag(e.clientX, (dt, ev) => {
     let cut = right.start + dt;
@@ -144,13 +153,29 @@ export function startSlip(e: PointerEvent | React.PointerEvent, clipId: string, 
   if (!f || !isTimeBased(f.clip)) return false;
   const { clip } = f;
   const all = [clip, ...along(base, clip, 'both').map((x) => x.clip).filter(isTimeBased)];
+  // Each clip moves through its own source at its own speed (a smoothed picture plays a copy with more
+  // frames than its sound's file); one shared limit, in timeline seconds, stops them together.
+  let lo = -Infinity;
+  let hi = Infinity;
+  for (const c of all) {
+    const m = c.mediaId ? ctx.media.get(c.mediaId) : undefined;
+    // The latest in point slipClip allows this clip.
+    const max = m && m.duration > 0 ? Math.max(0, usableDuration(m, c) - c.duration * c.speed) : Infinity;
+    lo = Math.max(lo, -c.in / c.speed);
+    hi = Math.min(hi, (max - c.in) / c.speed);
+  }
+  // No slip stays allowed.
+  lo = Math.min(lo, 0);
+  hi = Math.max(hi, 0);
   runDrag(e.clientX, (dt) => {
     // Dragging right reveals earlier source material.
-    const sourceDelta = snapToFrame(-dt, base.settings.fps) * clip.speed;
+    let shift = snapToFrame(-dt, base.settings.fps);
+    if (lo <= hi) shift = clamp(shift, lo, hi);
     previewEdit((d) => {
       for (const one of all) {
         const c = trackOf(d, one.id)?.clips.find((x) => x.id === one.id);
-        if (c) slipClip(c, sourceDelta, one.mediaId ? ctx.media.get(one.mediaId) : undefined);
+        // slipClip keeps its own limits as the last guard.
+        if (c) slipClip(c, shift * one.speed, one.mediaId ? ctx.media.get(one.mediaId) : undefined);
       }
     });
     return null;
@@ -177,9 +202,12 @@ export function startSlide(e: PointerEvent | React.PointerEvent, clipId: string,
     const gaps = gapBounds(t, c);
     lo = Math.max(lo, prev ? prev.start + minLen : gaps.prevEnd);
     hi = Math.min(hi, next ? clipEnd(next) - minLen - c.duration : gaps.nextStart - c.duration);
-    if (prev && isTimeBased(prev)) hi = Math.min(hi, prev.start + maxClipDuration(prev, prev.mediaId ? ctx.media.get(prev.mediaId) : undefined));
-    if (next && isTimeBased(next)) lo = Math.max(lo, next.start - next.in / next.speed - c.duration);
+    if (prev && isTimeBased(prev)) hi = Math.min(hi, prev.start + maxClipDuration(prev, usableMedia(prev.mediaId ? ctx.media.get(prev.mediaId) : undefined, prev)));
+    if (next && isTimeBased(next)) lo = Math.max(lo, next.start - headRoom(next) - c.duration);
   }
+  // The place where the clip is stays allowed.
+  lo = Math.min(lo, clip.start);
+  hi = Math.max(hi, clip.start);
   const exclude = new Set(slides.flatMap((x) => [x.clip.id, x.prev?.id ?? '', x.next?.id ?? '']));
   runDrag(e.clientX, (dt, ev) => {
     let start = clip.start + dt;

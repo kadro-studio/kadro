@@ -1,80 +1,237 @@
 // Clip enhancement tools: stabilisation, noise reduction, loudness and layouts.
 import type { DenoiseOptions, StabilizeOptions } from '../../shared/api';
 import { api } from '../api';
+import { clipLabel, taggedName } from '../core/clipNames';
 import { contentSize } from '../core/geometry';
 import { setPropAt } from '../core/keyframes';
+import { carryBeatSettings, swapClipMedia } from '../core/mediaswap';
 import { findClip, mediaMap } from '../core/project';
 import { clipHasAudio } from '../core/scene';
+import { MAX_SPEED, smoothOf, speedRange } from '../core/speed';
 import { clamp } from '../core/time';
-import type { AnimProp, Clip } from '../core/types';
+import type { AnimProp, Clip, SmoothSource } from '../core/types';
 import { t } from '../i18n';
-import { updateClip } from './actions';
-import { edit, toast, useEditor } from './editor';
-import { errText, importFiles } from './media';
+import { clipsChanged, prepareDetach } from './actions';
+import { edit, select, toast, useEditor } from './editor';
+import { confirmTransparent, importFiles } from './media';
+import { toolFailText } from './readFail';
 
 /** Seconds of source kept around a processed range so the clip stays trimmable. */
 const HANDLE = 2;
+const SLOW_HANDLE = 0.5;
+/** Most frames a smooth clip may have per frame of its recording (smoothing a smooth clip again multiplies them). */
+const MAX_SMOOTH = 8;
 export const MAX_VOLUME = 4;
 
 let taskSeq = 0;
 
-function startTask(onProgress?: (p: number) => void): { id: string; done: () => void } {
+interface Task {
+  id: string;
+  /** True once `signal` was aborted: the main process was told to stop, and a result is not used. */
+  cancelled: () => boolean;
+  done: () => void;
+}
+
+function startTask(onProgress?: (p: number) => void, signal?: AbortSignal): Task {
   const id = `task-${++taskSeq}`;
   const off = onProgress ? api.onTaskProgress((tid, p) => tid === id && onProgress(p)) : () => undefined;
-  return { id, done: off };
+  let stopped = !!signal?.aborted;
+  const stop = () => {
+    stopped = true;
+    void api.cancelTask(id).catch(() => undefined);
+  };
+  if (!stopped) signal?.addEventListener('abort', stop, { once: true });
+  return {
+    id,
+    cancelled: () => stopped,
+    done: () => {
+      off();
+      signal?.removeEventListener('abort', stop);
+    },
+  };
 }
 
 function clipMedia(clipId: string) {
   const p = useEditor.getState().project;
   const f = findClip(p, clipId);
   const m = f?.clip.mediaId ? p.media.find((x) => x.id === f.clip.mediaId) : undefined;
-  return f && m ? { clip: f.clip, m } : null;
+  // `label`: the clip's name as the timeline shows it, the base of its new name (not the file's: a copy's is a cache name).
+  return f && m ? { clip: f.clip, m, label: clipLabel(p, f.clip) } : null;
 }
 
-export async function stabilizeClip(clipId: string, opts: StabilizeOptions, onProgress?: (p: number) => void): Promise<boolean> {
+/**
+ * Replaces a video clip's source with a stabilised copy of the part it plays (plus handles). Aborting
+ * `signal` stops the calculation: then, as after a failure, the project is left as it was, and no
+ * toast is shown.
+ */
+export async function stabilizeClip(clipId: string, opts: StabilizeOptions, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<boolean> {
   const found = clipMedia(clipId);
   if (!found || found.clip.type !== 'video') return false;
-  const { clip, m } = found;
+  const { clip, m, label } = found;
+  if (!(await confirmTransparent(m, 'enh.stabilize')) || clipsChanged([clip], 'enh.stabilize')) return false;
   const used = clip.duration * clip.speed;
   const head = Math.min(HANDLE, clip.in);
   const tail = clamp(m.duration - clip.in - used, 0, HANDLE);
-  const task = startTask(onProgress);
+  const task = startTask(onProgress, signal);
   try {
+    if (task.cancelled()) return false;
     const out = await api.stabilize(m.path, clip.in - head, used + head + tail, opts, task.id);
-    const [asset] = await importFiles([out]);
-    if (!asset) return false;
-    updateClip(clipId, (c) => {
-      c.mediaId = asset.id;
-      c.in = head;
-      c.name = `${m.name} (${t('enh.stabilized')})`;
-    });
+    // Cancelled while the copy was made (or just as it was done): it stays in the cache, unused.
+    if (task.cancelled()) return false;
+    const name = taggedName(label, 'enh.stabilized');
+    const [asset] = await importFiles([out], name);
+    // Cancelled while the copy was imported: it stays in the media (the import's own step), unused.
+    if (!asset || task.cancelled() || clipsChanged([clip], 'enh.stabilize')) return false;
+    // The copy holds the file from clip.in - head on, sound included: the beat grid moves with it.
+    const timing = { offset: clip.in - head, length: used + head + tail };
+    edit((d) =>
+      swapClipMedia(
+        d,
+        clipId,
+        asset.id,
+        (c) => {
+          c.in = head;
+          c.name = name;
+        },
+        timing,
+      ),
+    );
     toast(t('enh.stabilizeDone'), 'success');
     return true;
   } catch (e) {
-    toast(errText(e), 'error');
+    // A stopped calculation fails on purpose: nothing to report.
+    if (!task.cancelled()) toast(toolFailText(e, label), 'error');
     return false;
   } finally {
     task.done();
   }
 }
 
-export async function denoiseClip(clipId: string, opts: DenoiseOptions, onProgress?: (p: number) => void): Promise<boolean> {
+/**
+ * Makes the slow moments of a video clip smooth: its source is replaced by a
+ * copy with made-up in-between frames, and the clip's speed is raised to match,
+ * so the clip keeps its place, its length and its timing. The clip's sound
+ * stays with the original file (moved to a linked audio clip when needed).
+ * Aborting `signal` stops the calculation: then, as after a failure, the
+ * project is left as it was. Moving the sound and the swap are one undo step.
+ */
+export async function smoothSlowMotion(
+  clipId: string,
+  mode: 'flow' | 'blend',
+  onProgress?: (p: number) => void,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const found = clipMedia(clipId);
+  if (!found || found.clip.type !== 'video') return false;
+  const { clip, m, label } = found;
+  const range = speedRange(clip);
+  if (range.min > 0.98) {
+    // A smoothed clip plays its copy at about normal speed: it is smooth already, not too fast.
+    if (smoothOf(clip) > 1) toast(t('enh.slowmoAlready'), 'info');
+    else toast(t('enh.slowmoNotSlow'), 'error');
+    return false;
+  }
+  // Enough new frames for the slowest moment (the project may also show more frames a second than the
+  // file has), as long as the fastest moment stays playable.
+  const need = useEditor.getState().project.settings.fps / ((m.fps > 0 ? Math.min(60, m.fps) : 30) * range.min);
+  let factor = need > 4.4 ? 8 : need > 2.2 ? 4 : 2;
+  while (factor > 2 && range.max * factor > MAX_SPEED) factor /= 2;
+  if (range.max * factor > MAX_SPEED) {
+    toast(t('enh.slowmoTooFast'), 'error');
+    return false;
+  }
+  // Smoothing a smooth clip again multiplies its frames: past MAX_SMOOTH it is refused.
+  if (smoothOf(clip) * factor > MAX_SMOOTH) {
+    toast(t('enh.slowmoTooMuch'), 'error');
+    return false;
+  }
+  // Before any work: a clip whose copy the user declines keeps its own sound, and no step is added.
+  if (!(await confirmTransparent(m, 'enh.slowmo')) || clipsChanged([clip], 'enh.slowmo')) return false;
+  const used = clip.duration * clip.speed;
+  // Every extra second costs a long calculation, so the room left for trimming is short here.
+  const head = Math.min(SLOW_HANDLE, clip.in);
+  const tail = clamp(m.duration - clip.in - used, 0, SLOW_HANDLE);
+  // Where the copy's frames come from: a copy of a copy points at the first one's source.
+  const from = clip.in - head;
+  const source: SmoothSource = m.smoothOf
+    ? { media: m.smoothOf.media, from: m.smoothOf.from + from / m.smoothOf.k, k: m.smoothOf.k * factor }
+    : { media: m.id, from, k: factor };
+  // A smooth clip smoothed again gets its new copy from that source file, with all its frames at once (the
+  // same part of it, as many frames for each of its frames as the clip now counts). Made from the first
+  // copy, it lacked that copy's missing last frames too (the interpolation stops short of a range's last
+  // frame each time: 2.4 frames of the recording held at the end instead of one), and its in-between
+  // frames were made up from made-up ones. From the first copy only when that file is not in the media
+  // or missing. Either way the copy plays the same: its time is (the first copy's time − from) × factor.
+  const p0 = useEditor.getState().project;
+  const original = m.smoothOf ? p0.media.find((x) => x.id === m.smoothOf?.media) : undefined;
+  const request =
+    m.smoothOf && original && original.duration > 0 && useEditor.getState().runtime[original.id]?.status !== 'missing'
+      ? { path: original.path, from: source.from, length: Math.min((used + head + tail) / m.smoothOf.k, original.duration - source.from), factor: source.k }
+      : { path: m.path, from, length: used + head + tail, factor };
+  const name = taggedName(label, 'enh.slowmoTag');
+  const task = startTask(onProgress, signal);
+  try {
+    if (task.cancelled()) return false;
+    const out = await api.slowMotion(request.path, request.from, request.length, request.factor, mode, task.id);
+    // Cancelled while the copy was made (or just as it was done): it stays in the cache, unused.
+    if (task.cancelled()) return false;
+    const [asset] = await importFiles([out], name);
+    // Cancelled while the copy was imported: it stays in the media (that is the import's own step), unused.
+    if (!asset || task.cancelled() || clipsChanged([clip], 'enh.slowmo')) return false;
+    // The smooth copy is silent: a video carrying its own sound hands it to a linked audio clip, in the same step.
+    const sound = prepareDetach(useEditor.getState().project, clipId);
+    edit((d) => {
+      sound?.apply(d);
+      const c = d.tracks.flatMap((tr) => tr.clips).find((x) => x.id === clipId);
+      if (!c) return;
+      c.mediaId = asset.id;
+      c.in = head * factor;
+      c.speed = c.speed * factor;
+      // The speed now counts the copy's frames; the factor lets display, speed input and templates count real ones.
+      c.smoothFactor = smoothOf(c) * factor;
+      c.name = name;
+      const copy = d.media.find((x) => x.id === asset.id);
+      if (copy) copy.smoothOf = source;
+      carryBeatSettings(d, m.id, asset.id);
+    });
+    if (sound) select([clipId, sound.audio.id]);
+    toast(t('enh.slowmoDone'), 'success');
+    return true;
+  } catch (e) {
+    // A stopped calculation fails on purpose: nothing to report.
+    if (!task.cancelled()) toast(toolFailText(e, label), 'error');
+    return false;
+  } finally {
+    task.done();
+  }
+}
+
+/**
+ * Replaces a clip's source with a copy of its file whose sound is cleaned. Aborting `signal` stops
+ * the calculation: then, as after a failure, the project is left as it was, and no toast is shown.
+ */
+export async function denoiseClip(clipId: string, opts: DenoiseOptions, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<boolean> {
   const found = clipMedia(clipId);
   if (!found || !clipHasAudio(found.clip, mediaMap(useEditor.getState().project))) return false;
-  const { m } = found;
-  const task = startTask(onProgress);
+  const { m, label } = found;
+  const task = startTask(onProgress, signal);
   try {
+    if (task.cancelled()) return false;
     const out = await api.denoise(m.path, opts, task.id);
-    const [asset] = await importFiles([out]);
-    if (!asset) return false;
-    updateClip(clipId, (c) => {
-      c.mediaId = asset.id;
-      c.name = `${m.name} (${t('enh.denoised')})`;
-    });
+    // Cancelled while the copy was made (or just as it was done): it stays in the cache, unused.
+    if (task.cancelled()) return false;
+    const name = taggedName(label, 'enh.denoised');
+    const [asset] = await importFiles([out], name);
+    // Cancelled while the copy was imported: it stays in the media (the import's own step), unused.
+    if (!asset || task.cancelled()) return false;
+    // The cleaned copy is the whole file on the same time base (main/media.ts denoise keeps the sound
+    // where it was): it keeps the beat grid as well.
+    edit((d) => swapClipMedia(d, clipId, asset.id, (c) => void (c.name = name), { offset: 0 }));
     toast(t('enh.denoiseDone'), 'success');
     return true;
   } catch (e) {
-    toast(errText(e), 'error');
+    // A stopped calculation fails on purpose: nothing to report.
+    if (!task.cancelled()) toast(toolFailText(e, label), 'error');
     return false;
   } finally {
     task.done();
@@ -100,7 +257,8 @@ export async function normalizeLoudness(clipIds: string[], target: number, onPro
           gains.set(id, clamp(10 ** (db / 20), 0.05, MAX_VOLUME));
         }
       } catch (e) {
-        toast(errText(e), 'error');
+        // The clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3, round 2e).
+        toast(toolFailText(e, found.label), 'error');
       }
     }
     onProgress?.(++done / clipIds.length);

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useT } from '../i18n';
 import { Icon } from './Icon';
 
 /** Value change callback: `final` is true when the gesture ends (one undo step). */
@@ -41,15 +42,54 @@ export function SliderField({
   /** Slider range end; the number field may still go up to `max`. */
   softMax?: number;
 }) {
+  const t = useT();
   const [text, setText] = useState(fmt(value, step));
   const [focused, setFocused] = useState(false);
   useEffect(() => {
     if (!focused) setText(fmt(value, step));
   }, [value, step, focused]);
+  // The number as the box showed it when it got focus (null: left with Escape, nothing to commit). Leaving the box
+  // commits only a number that was changed: it shows the value rounded, and committing that would move the value, or
+  // set a keyframe.
+  const shownAtFocus = useRef<string | null>(null);
+  // Where the slider was moved to since its last commit (null: not moved). Letting it go (pointer or key, or leaving
+  // it) commits that, and only after a move: tabbing onto the slider or clicking its thumb changes nothing. It is the
+  // value asked for, not the one the slider shows by then: a field that shows another (a speed held at a limit) is
+  // told what was asked for, as during the move.
+  const moved = useRef<number | null>(null);
+  // What holds the slider: the pointers pressed on it and the keys held on it. What they move shows live and is
+  // committed when one is let go. A touch the browser takes over (pointercancel when a scroll starts) can still move
+  // the slider: it lets go when the finger lifts; a mouse or a pen lets go at its pointercancel (no pointerup follows
+  // it). A change while nothing holds the slider (assistive technology setting the value) is a step of its own,
+  // committed at once. Leaving the slider commits what was moved and lets go of the keys, but not of a pointer still
+  // pressed: the browser goes on dragging when the focus moves (Tab, or a question taking it), and the rest of that
+  // drag is one more step, committed when the pointer is let go.
+  const pointers = useRef(new Set<number>());
+  const keys = useRef(new Set<string>());
+  // The slider's value as the page last drew it. The browser keeps a range on its steps, so a value off them (a speed
+  // stopped at a curve's limit, 1.13 on 0.05 steps) reads back as the nearest step (1.15). React reports that as a
+  // change the next time the browser sends one (the 'change' after a drag, a click or a key): nothing was moved
+  // there, and taking it would put the step in place of the value the field holds, as a second undo step.
+  const rangeEl = useRef<HTMLInputElement>(null);
+  const drawn = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    drawn.current = rangeEl.current?.value ?? null;
+  });
+  const letGo = () => {
+    const v = moved.current;
+    moved.current = null;
+    if (v !== null) onChange(v, true);
+  };
+  const lift = (e: React.TouchEvent) => {
+    if (!e.targetTouches.length) pointers.current.clear();
+    letGo();
+  };
 
   const commitText = () => {
+    const was = shownAtFocus.current;
+    shownAtFocus.current = null;
     const v = Number(text.replace(',', '.'));
-    if (Number.isFinite(v)) onChange(Math.min(max, Math.max(min, v)), true);
+    if (was !== null && text !== was && Number.isFinite(v)) onChange(Math.min(max, Math.max(min, v)), true);
     else setText(fmt(value, step));
   };
 
@@ -66,28 +106,55 @@ export function SliderField({
     <div className="field slider-field">
       <label
         className="field-label"
-        title={defaultValue !== undefined ? `${label} — double-click to reset` : label}
+        title={defaultValue !== undefined ? t('common.resetHint', { label }) : label}
         onDoubleClick={() => defaultValue !== undefined && onChange(defaultValue, true)}
       >
         {label}
       </label>
       <div className="slider-row">
         <input
+          ref={rangeEl}
           type="range"
           min={min}
           max={softMax ?? max}
           step={step}
           value={Math.min(softMax ?? max, value)}
           style={fill}
-          onChange={(e) => onChange(Number(e.target.value), false)}
-          onPointerUp={(e) => onChange(Number((e.target as HTMLInputElement).value), true)}
-          onKeyUp={(e) => onChange(Number((e.target as HTMLInputElement).value), true)}
+          onPointerDown={(e) => void pointers.current.add(e.pointerId)}
+          onKeyDown={(e) => void keys.current.add(e.code || e.key)}
+          onChange={(e) => {
+            if (e.target.value === drawn.current) return;
+            const v = Number(e.target.value);
+            if (!pointers.current.size && !keys.current.size) return onChange(v, true);
+            moved.current = v;
+            onChange(v, false);
+          }}
+          onPointerUp={(e) => {
+            pointers.current.delete(e.pointerId);
+            letGo();
+          }}
+          onPointerCancel={(e) => {
+            if (e.pointerType === 'touch') return;
+            pointers.current.delete(e.pointerId);
+            letGo();
+          }}
+          onTouchEnd={lift}
+          onTouchCancel={lift}
+          onKeyUp={(e) => {
+            keys.current.delete(e.code || e.key);
+            letGo();
+          }}
+          onBlur={() => {
+            keys.current.clear();
+            letGo();
+          }}
         />
         <input
           className="num-input"
           value={text}
           onFocus={(e) => {
             setFocused(true);
+            shownAtFocus.current = e.target.value;
             e.target.select();
           }}
           onBlur={() => {
@@ -98,6 +165,8 @@ export function SliderField({
           onKeyDown={(e) => {
             if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
             if (e.key === 'Escape') {
+              // Leaves the box as it was: the blur that follows commits nothing.
+              shownAtFocus.current = null;
               setText(fmt(value, step));
               setFocused(false);
               (e.target as HTMLInputElement).blur();

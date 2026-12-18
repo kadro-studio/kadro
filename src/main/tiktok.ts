@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { LinkVideo, LinkToolStatus } from '../shared/api';
 import { ffmpegPath } from './ffmpeg';
+import { renameRetrying } from './fsretry';
 
 const UA = 'Kadro/0.1 (free open-source video editor)';
 const RELEASE_API = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest';
@@ -130,7 +131,7 @@ async function ensureTool(onProgress: (p: number) => void): Promise<string> {
     if (actual !== expected) throw new Error('yt-dlp checksum mismatch: the download was damaged or altered');
     const tmp = `${toolPath()}.part`;
     await fs.promises.writeFile(tmp, bin, { mode: 0o755 });
-    await fs.promises.rename(tmp, toolPath());
+    await renameRetrying(tmp, toolPath());
     fs.writeFileSync(toolInfoPath(), JSON.stringify({ version: rel.tag_name, sha256: actual, installed: Date.now() } satisfies ToolInfo));
     onProgress(1);
     return toolPath();

@@ -20,13 +20,16 @@ import { toast } from '../store/editor';
 import { IconButton } from '../ui/controls';
 import { Modal } from './Modal';
 
-const MOUSE: { key: I18nKey; keys: string[] }[] = [
-  { key: 'sc.marquee', keys: ['Drag'] },
+/** A key name is the same in every language; a gesture ("Drag", "Shift+Click") is a text. */
+type MouseKey = 'Ctrl' | 'Alt' | I18nKey;
+const MOUSE: { key: I18nKey; keys: MouseKey[] }[] = [
+  { key: 'sc.marquee', keys: ['sc.mouseDrag'] },
   { key: 'sc.insertDrop', keys: ['Ctrl'] },
   { key: 'sc.noSnap', keys: ['Alt'] },
-  { key: 'sc.razorAll', keys: ['Shift+Click'] },
-  { key: 'sc.zoomWheel', keys: ['Ctrl+Wheel'] },
+  { key: 'sc.razorAll', keys: ['sc.mouseShiftClick'] },
+  { key: 'sc.zoomWheel', keys: ['sc.mouseCtrlWheel'] },
 ];
+const keyName = (k: MouseKey, t: (key: I18nKey) => string): string => (k === 'Ctrl' || k === 'Alt' ? k : t(k));
 
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
@@ -128,11 +131,13 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
           <section>
             <div className="keymap-group">{t('shortcuts.mouse')}</div>
             {MOUSE.map((m) => (
-              <div key={m.key} className="keymap-row">
-                <span className="keymap-label">{t(m.key)}</span>
+              <div key={m.key} className="keymap-row mouse">
+                <span className="keymap-label" title={t(m.key)}>
+                  {t(m.key)}
+                </span>
                 <span className="keymap-keys">
                   {m.keys.map((k) => (
-                    <kbd key={k}>{k}</kbd>
+                    <kbd key={k}>{keyName(k, t)}</kbd>
                   ))}
                 </span>
                 <span className="keymap-actions" />

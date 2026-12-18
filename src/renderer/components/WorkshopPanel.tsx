@@ -1,13 +1,17 @@
 // Community workshop browser in the left panel.
 import { useEffect, useState } from 'react';
-import type { WorkshopItem } from '../../shared/api';
+import type { WorkshopComment, WorkshopItem } from '../../shared/api';
 import { api } from '../api';
-import { useT, type I18nKey } from '../i18n';
+import { useLang, useT, type I18nKey } from '../i18n';
 import { openDialog } from '../store/actions';
 import {
+  addComment,
   installedVersion,
   installItem,
+  loadComments,
   loadItems,
+  removeComment,
+  reportComment,
   moderate,
   removeOwnItem,
   reportItem,
@@ -19,6 +23,7 @@ import {
   toggleLike,
   useWorkshop,
   WORKSHOP_CLOSED,
+  workshopErrText,
   type KindFilter,
   type Sort,
 } from '../store/workshop';
@@ -89,11 +94,142 @@ function ItemCard({ item }: { item: WorkshopItem }) {
   );
 }
 
+/** Day and month of a comment, in the interface language (with the year when it is not this one). */
+function commentDate(iso: string, lang: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const sameYear = d.getFullYear() === new Date().getFullYear();
+  return d.toLocaleDateString(lang, sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function CommentRow({ c, signedIn }: { c: WorkshopComment; signedIn: boolean }) {
+  const t = useT();
+  const lang = useLang((s) => s.lang);
+  const mod = useWorkshop((s) => !!s.account?.moderator);
+  return (
+    <div className={`ws-comment ${c.status === 'hidden' ? 'hidden' : ''}`}>
+      <div className="ws-comment-head">
+        <strong>{c.author}</strong>
+        {c.mod && <span className="ws-comment-tag">{t('ws.c.mod')}</span>}
+        {c.status === 'hidden' && <span className="ws-comment-tag">{t('ws.c.hidden')}</span>}
+        <span className="ws-comment-date">
+          {commentDate(c.created, lang)}
+          {c.edited ? ` · ${t('ws.c.edited')}` : ''}
+        </span>
+      </div>
+      <div className="ws-comment-text">{c.content}</div>
+      {signedIn && (
+        <div className="ws-comment-actions">
+          {(c.own || mod) && (
+            <button className="link-btn" onClick={() => void removeComment(c)}>
+              {t('common.delete')}
+            </button>
+          )}
+          {!c.own && (
+            <button className="link-btn" onClick={() => void reportComment(c)}>
+              {t('ws.c.report')}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Comments under a published work: read by anyone, written by members with a confirmed e-mail. */
+function Comments({ item }: { item: WorkshopItem }) {
+  const t = useT();
+  const account = useWorkshop((s) => s.account);
+  const state = useWorkshop((s) => (s.comments && s.comments.itemId === item.id ? s.comments : null));
+  const [text, setText] = useState('');
+  // A saved login the workshop no longer takes: offer to sign in again instead of the box.
+  const refused = account?.valid === false;
+  // Loaded again whenever the site sees another reader: signing in or out, or the saved login
+  // refused or taken again (even for the same user). The list then says which comments are the
+  // user's own, and an error that came with the old login goes. A login kept "offline" is the
+  // same reader.
+  const login = account?.login ?? '';
+  useEffect(() => {
+    void loadComments(item.id);
+  }, [item.id, login, refused]);
+  const send = async () => {
+    if (await addComment(item.id, text)) setText('');
+  };
+  const canWrite = !!account && !refused && account.confirmed !== false;
+  // A load that failed: what went wrong, and «Спробувати ще», which asks for that page again. A later
+  // page («Показати ще») says so under the comments already shown, which stay; the first page where
+  // the list would be (comments shown before stay too: "could not refresh", AP-ui#2). The reason is
+  // worded here, in the interface language of the moment (AP-ui#1).
+  const failed = state?.error ? (
+    <>
+      <span className="beat-warn">{t(state.refreshFailed ? 'ws.c.refreshFailed' : 'ws.c.loadFailed', { err: workshopErrText(state.error) })}</span>
+      <button className="btn small" onClick={() => void loadComments(item.id, !!state.moreFailed)}>
+        {t('ws.retry')}
+      </button>
+    </>
+  ) : null;
+  return (
+    <div className="ws-comments">
+      <h4 className="ws-comments-title">{state && state.count > 0 ? t('ws.c.count', { n: state.count }) : t('ws.c.title')}</h4>
+      {state && !state.open ? (
+        <span className="panel-hint" style={{ margin: 0 }}>
+          {t('ws.c.off')}
+        </span>
+      ) : canWrite ? (
+        <>
+          <textarea
+            className="text-input ws-comment-input"
+            rows={3}
+            maxLength={2000}
+            placeholder={t('ws.c.placeholder')}
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void send();
+            }}
+          />
+          <button className="btn small primary ws-comment-send" disabled={!text.trim() || !!state?.sending} onClick={() => void send()}>
+            {t('ws.c.send')}
+          </button>
+        </>
+      ) : (
+        <span className="panel-hint" style={{ margin: 0 }}>
+          {!account ? t('ws.c.signIn') : refused ? t('prefs.ws.invalid', { name: account.name }) : t('ws.c.confirm')}{' '}
+          {(!account || refused) && (
+            <button className="link-btn" onClick={signIn}>
+              {t('ws.signIn')}
+            </button>
+          )}
+        </span>
+      )}
+      {!state?.moreFailed && failed}
+      {state && !state.loading && !state.error && state.list.length === 0 && state.open && (
+        <span className="panel-hint" style={{ margin: 0 }}>
+          {t('ws.c.none')}
+        </span>
+      )}
+      {state?.list.map((c) => <CommentRow key={c.id} c={c} signedIn={!!account && !refused} />)}
+      {state?.moreFailed && failed}
+      {state?.loading && <span className="panel-hint">{t('ws.loading')}</span>}
+      {state && !state.loading && !state.error && state.page < state.pages && (
+        <button className="btn small" onClick={() => void loadComments(item.id, true)}>
+          {t('ws.more')}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function ItemDetails({ item }: { item: WorkshopItem }) {
   const t = useT();
   const account = useWorkshop((s) => s.account);
-  const own = item.own ?? (!!account && account.name === item.author);
+  // Whose work it is, as the site said when the work was loaded (older sites: by the name).
+  const author = item.own ?? (!!account && account.name === item.author);
+  // What only the author can do needs a saved login: after signing out it goes.
+  const own = !!account && author;
   const mod = !!account?.moderator;
+  // Reporting needs a login the workshop takes.
+  const canReport = !!account && account.valid !== false;
   return (
     <div className="ws-details">
       <button className="btn small ws-back" onClick={() => useWorkshop.setState({ open: null })}>
@@ -105,7 +241,8 @@ function ItemDetails({ item }: { item: WorkshopItem }) {
       <div className="ws-meta-line">
         {t(`ws.kind.${item.kind}` as I18nKey)} · {item.author} · v{item.version}
       </div>
-      {item.status === 'pending' && <div className="ws-pending-box">{t(own ? 'ws.pendingHint' : 'ws.pendingMod')}</div>}
+      {/* "Approve it or send it back" only with the buttons for it, i.e. for a moderator. */}
+      {item.status === 'pending' && (author || mod) && <div className="ws-pending-box">{t(author ? 'ws.pendingHint' : 'ws.pendingMod')}</div>}
       {item.rejected && item.status !== 'publish' && <div className="ws-pending-box error">{t('ws.rejectedBox', { reason: item.rejected })}</div>}
       {mod && !!item.reports && (
         <div className="ws-pending-box error">
@@ -158,7 +295,7 @@ function ItemDetails({ item }: { item: WorkshopItem }) {
           </button>
         </div>
       )}
-      {!own && !mod && item.status === 'publish' && account && (
+      {!own && !mod && item.status === 'publish' && canReport && (
         <button className="link-btn ws-report" onClick={() => void reportItem(item)}>
           {t('ws.report')}
         </button>
@@ -180,6 +317,7 @@ function ItemDetails({ item }: { item: WorkshopItem }) {
           </button>
         </div>
       )}
+      {item.status === 'publish' && <Comments item={item} />}
     </div>
   );
 }
@@ -198,7 +336,8 @@ export function WorkshopPanel() {
   return (
     <>
       <div className="ws-top">
-        {s.account ? (
+        {/* A saved login the workshop refused shows the sign-in buttons again. */}
+        {s.account && s.account.valid !== false ? (
           <button className="ws-account" title={`${t('ws.signedInAs', { name: s.account.name })} · ${t('ws.myAccount')}`} onClick={openAccount}>
             <Icon name="check" size={13} /> {s.account.name}
           </button>
@@ -218,6 +357,7 @@ export function WorkshopPanel() {
         </button>
       </div>
       {!s.account && <span className="panel-hint ws-account-hint">{t('ws.accountHint')}</span>}
+      {s.account?.valid === false && <span className="panel-hint ws-account-hint">{t('prefs.ws.invalid', { name: s.account.name })}</span>}
       {s.account?.confirmed === false && (
         <div className="ws-pending-box">
           {t('ws.unconfirmed')}{' '}
@@ -282,7 +422,7 @@ export function WorkshopPanel() {
           <Icon name="alert" size={22} />
           <span>{t('ws.unavailable')}</span>
           <span className="panel-hint" style={{ margin: 0 }}>
-            {s.error}
+            {workshopErrText(s.error)}
           </span>
           <button className="btn small" onClick={() => void loadItems()}>
             {t('ws.retry')}

@@ -17,6 +17,11 @@ export interface PromptSpec {
   buttons: PromptButton[];
   /** Answer for Esc, the close button and a click outside. */
   cancelId: string;
+  /**
+   * The button that starts with the focus, so Space and Enter press it: by default the primary one
+   * (else the last). A question before a loss names its safe answer here.
+   */
+  focus?: string;
   /** Shows a text field; its value is passed to answer(). */
   input?: { value: string; placeholder?: string };
 }

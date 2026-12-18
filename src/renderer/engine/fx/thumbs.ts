@@ -9,7 +9,7 @@ import { resolveScene, type LayerPlan } from '../../core/scene';
 import { Compositor, hexToRgb, type DrawItem } from '../gl';
 import { loadSample, sampleIfLoaded, type SampleId } from '../samples';
 import { paramValues } from './registry';
-import type { FxDef } from './types';
+import { usesBeat, type FxDef } from './types';
 
 const W = 256;
 const H = 144;
@@ -38,6 +38,7 @@ function plan(id: string, localTime: number): LayerPlan {
     blur: 0,
     fade: null,
     mask: null,
+    boxMask: null,
     reveal: 1,
     tail: false,
     group: null,
@@ -88,7 +89,9 @@ function drawFx(def: FxDef, t: number): HTMLCanvasElement | null {
     // Overlays are shown over a photo, backgrounds on their own.
     items = def.category === 'background' ? [genItem] : [item('mountain', a, plan('photo', 0)), genItem];
   } else if (def.kind === 'effect') {
-    items = [item('mountain', a, plan('fx', t), { effects: [{ def, params: paramValues(def, undefined) }] })];
+    // Effects on the beat are shown with a steady 120 BPM, a moment after a hit.
+    const beat = usesBeat(def) ? [t % 0.5, 0.5, Math.floor(t / 0.5), 1] : undefined;
+    items = [item('mountain', a, plan('fx', t), { effects: [{ def, params: paramValues(def, undefined), beat }] })];
   } else {
     const group = { key: 'g', type: def.id, progress: t, params: undefined };
     items = [
@@ -116,7 +119,8 @@ export async function fxThumbnail(def: FxDef): Promise<string | null> {
   if (hit) return hit;
   if (!(await samplesReady())) return null;
   try {
-    const canvas = drawFx(def, def.kind === 'transition' ? 0.5 : def.kind === 'generator' ? 2.2 : 0.6);
+    // An effect on the beat is pictured just after a hit, while it is at its strongest.
+    const canvas = drawFx(def, def.kind === 'transition' ? 0.5 : def.kind === 'generator' ? 2.2 : usesBeat(def) ? 0.52 : 0.6);
     if (!canvas) return null;
     const url = canvas.toDataURL('image/jpeg', 0.86);
     cache.set(key, url);

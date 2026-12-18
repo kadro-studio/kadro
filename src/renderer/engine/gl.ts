@@ -2,10 +2,12 @@
 // crop, colour grading, blur, chroma key, blend modes and transition masks.
 // The same code renders the live preview and exported frames.
 import type { LayerPlan } from '../core/scene';
-import type { Size } from '../core/geometry';
+import { effectMargin, paddedRect, type Size } from '../core/geometry';
+import { inBox } from '../core/modifiers';
 import type { Adjust, BlendMode, ChromaKey } from '../core/types';
+import { effectReach } from './fx/builtins';
 import { getFx, paramValues, reportFxError } from './fx/registry';
-import { MAX_FX_PARAMS, type FxDef } from './fx/types';
+import { BEAT_GLSL, MAX_FX_PARAMS, usesBeat, type FxDef } from './fx/types';
 
 export type YuvMatrix = 'bt601' | 'bt709' | 'bt2020';
 
@@ -63,15 +65,21 @@ export interface DrawItem {
   colorize: [number, number, number, number] | null;
   chroma: ChromaKey;
   blend: BlendMode;
-  /** Enabled shader effects, applied to the source in order. */
-  effects: { def: FxDef; params: number[] }[];
+  /**
+   * Enabled shader effects, applied to the source in order. `beat` is the shader's
+   * u_beat (see BEAT_GLSL), `time` its u_time (missing: the item's time).
+   */
+  effects: { def: FxDef; params: number[]; beat?: number[]; time?: number }[];
   /** 3D LUT (RGB floats, red fastest) and its strength 0..1. */
   lut: { key: string; size: number; data: Float32Array; amount: number } | null;
   /** Tone curves as a 256×1 RGBA table. */
   curves: { key: string; data: Uint8Array } | null;
   /** HSL band shifts (8 × hue, saturation, lightness in -1..1). */
   hsl: Float32Array | null;
-  /** Seconds since the clip started (animated effects). */
+  /**
+   * Seconds since the clip started, at the frame's own moment also in a
+   * motion-blur sample (generators, and effects without their own time).
+   */
   time: number;
 }
 
@@ -86,14 +94,18 @@ in vec2 a_pos;
 uniform mat3 u_matrix;
 uniform vec4 u_uvRect;
 uniform vec4 u_localRect;
+uniform vec4 u_picRect;
 out vec2 v_uv;
 out vec2 v_local;
+out vec2 v_pic;
 void main() {
   vec3 p = u_matrix * vec3(a_pos, 1.0);
   gl_Position = vec4(p.xy, 0.0, 1.0);
   v_uv = mix(u_uvRect.xy, u_uvRect.zw, a_pos);
   // Position within the uncropped, unflipped content (0,0 = top-left), for shape masks.
   v_local = mix(u_localRect.xy, u_localRect.zw, a_pos);
+  // Position within the picture itself: v_uv without the margin effects may have drawn into.
+  v_pic = mix(u_picRect.xy, u_picRect.zw, a_pos);
 }`;
 
 const FS = `#version 300 es
@@ -101,6 +113,7 @@ precision highp float;
 precision highp sampler3D;
 in vec2 v_uv;
 in vec2 v_local;
+in vec2 v_pic;
 out vec4 outColor;
 
 uniform sampler3D u_lut;
@@ -132,6 +145,10 @@ uniform int u_maskType;
 uniform vec4 u_mask;
 uniform vec2 u_resolution;
 uniform float u_aspect;
+uniform int u_boxMaskType;   // in/out animation reveal in the box of the layer: 0 none, 1 linear, 2 circle
+uniform vec4 u_boxMask;
+uniform float u_boxAspect;   // visible box width / height
+uniform highp vec4 u_localRect;  // as in the vertex shader
 uniform sampler2D u_curves;  // 256x1 RGBA tone curve table (unit 4)
 uniform int u_curvesOn;
 uniform int u_hslOn;
@@ -316,6 +333,14 @@ float maskValue() {
   return 1.0 - smoothstep(u_mask.z - u_mask.w, u_mask.z, a01);
 }
 
+// The same reveals across the visible (cropped) box of the layer: 0..1, origin top-left.
+float boxMaskValue() {
+  vec2 bp = (v_local - u_localRect.xy) / max(vec2(1e-6), u_localRect.zw - u_localRect.xy);
+  if (u_boxMaskType == 1) return 1.0 - smoothstep(u_boxMask.z - u_boxMask.w, u_boxMask.z + u_boxMask.w, dot(bp, u_boxMask.xy));
+  float r = length((bp - u_boxMask.xy) * vec2(u_boxAspect, 1.0));
+  return 1.0 - smoothstep(u_boxMask.z - u_boxMask.w, u_boxMask.z, r);
+}
+
 void main() {
   vec4 src = u_solid == 1 ? u_color : sampleSource(v_uv);
   vec3 c = src.rgb;
@@ -335,12 +360,13 @@ void main() {
     c = mix(c, lc, u_lutParams.y);
   }
   if (u_adj2.w != 0.0) {
-    float d = length(v_uv - 0.5) * 1.4142;
+    float d = length(v_pic - 0.5) * 1.4142;
     c *= 1.0 - u_adj2.w * smoothstep(0.3, 1.0, d);
   }
   if (u_fade.a > 0.0) c = mix(c, u_fade.rgb, u_fade.a);
   c = clamp(c, 0.0, 1.0);
   alpha *= u_opacity * maskValue() * shapeMask();
+  if (u_boxMaskType != 0) alpha *= boxMaskValue();
   if (u_blendMode > 0) {
     // The backdrop copy is premultiplied (opaque for the main canvas).
     vec4 bd = texture(u_backdrop, gl_FragCoord.xy / u_resolution);
@@ -432,6 +458,17 @@ void main() {
   outColor = o;
 }`;
 
+// Adds a weighted copy of a frame to a sum (motion-blur samples), or shows the sum.
+const SUM_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 outColor;
+uniform sampler2D u_tex;
+uniform float u_w;
+void main() {
+  outColor = vec4(texture(u_tex, v_uv).rgb * u_w, u_w);
+}`;
+
 // Shared by effect and transition programs (see engine/fx/types.ts for the mod API).
 const FX_HELPERS = `
 #define PI 3.141592653589793
@@ -439,8 +476,35 @@ float rand(vec2 co) { return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 `;
 
-/** Full fragment shader for an effect or transition definition. */
-function fxSource(def: FxDef): string {
+// The padded effect pass (see fxSource). PAD_UV, kd_padUv(), is the picture's uv, margin included.
+// It and PAD_KEEP come before the mod's #define lines, so no parameter (each is a #define) and no
+// macro of the mod's own can reach what they use: swizzles such as kd_padDst.z and .w, and the GLSL
+// built-ins mix, max, abs and bvec4. main() comes after the mod's code: like the pass without a
+// margin it names main, outColor and effect, and beyond that only kd_padUv, plus kd_padKeep and src in
+// PAD_MAIN_KEEP, which no parameter may take (RESERVED in fx/types.ts). PAD_MAIN_KEEP is for an effect
+// that does not reach out: outside the picture (uv beyond 0..1) it hands on what its input has there.
+// Both are taken and one is picked per pixel (mix with a bvec4 selects, it does not blend), so the
+// effect never runs inside a branch: its own loops and texture reads stay as in an unpadded pass.
+// Every name the padded pass adds starts with kd_ (kd_padUv, kd_padKeep, kd_padSrc, kd_padDst,
+// kd_padPx), so a mod's own code cannot declare one by accident (MODS.md lists them; fx/shadertoy.ts
+// renames them).
+const PAD_UV = 'vec2 kd_padUv() { return vec2(v_uv.x * kd_padDst.x + kd_padDst.z, 1.0 - (v_uv.y * kd_padDst.y + kd_padDst.w)); }';
+const PAD_MAIN = 'void main() { outColor = effect(kd_padUv()); }';
+const PAD_KEEP = `vec4 kd_padKeep(vec4 margin, vec4 picture) {
+  vec2 q = abs(vec2(v_uv.x * kd_padDst.x + kd_padDst.z, v_uv.y * kd_padDst.y + kd_padDst.w) - 0.5);
+  return mix(margin, picture, bvec4(max(q.x, q.y) <= 0.5));
+}`;
+const PAD_MAIN_KEEP = 'void main() { outColor = kd_padKeep(src(kd_padUv()), effect(kd_padUv())); }';
+
+/**
+ * Full fragment shader for an effect or transition definition. `padded` (effects only): the
+ * pass draws into a transparent margin around the picture (see Compositor.runEffects), while
+ * uv and u_size stay the picture's own; src() reads an input that may have a margin of its own.
+ * `keepMargin` (with `padded`): the effect does not reach out of the picture, so outside its
+ * 0..1 the pass leaves the margin as the passes before drew it (an outline's line), instead of
+ * running the effect on uv it was never written for (a glitch wrapping, black bars).
+ */
+function fxSource(def: FxDef, padded = false, keepMargin = false): string {
   const defines = def.params.map((p, i) => `#define ${p.id} u_p[${i}]`).join('\n');
   const head = `#version 300 es
 precision highp float;
@@ -465,6 +529,28 @@ ${defines}
 ${def.glsl}
 void main() { outColor = generate(vec2(v_uv.x, 1.0 - v_uv.y)); }`;
   }
+  if (def.kind === 'effect' && padded) {
+    // kd_padSrc maps the picture's uv into the input, kd_padDst the target (margin included) onto it.
+    return `${head}
+uniform sampler2D u_src;
+uniform vec2 u_size;
+uniform float u_time;
+uniform int u_flipSrc;
+uniform vec4 kd_padSrc;
+uniform vec4 kd_padDst;
+uniform vec2 kd_padPx;
+vec4 src(vec2 uv) {
+  vec2 t = vec2(uv.x, 1.0 - uv.y) * kd_padSrc.xy + kd_padSrc.zw;
+  vec4 c = texture(u_src, t);
+  vec2 e = min(t, 1.0 - t) * kd_padPx + 0.5; // transparent outside the input, not its edge stretched
+  return vec4(c.rgb, c.a * clamp(min(e.x, e.y), 0.0, 1.0));
+}
+${PAD_UV}
+${keepMargin ? `${PAD_KEEP}\n` : ''}${usesBeat(def) ? BEAT_GLSL : ''}${defines}
+#line 1
+${def.glsl}
+${keepMargin ? PAD_MAIN_KEEP : PAD_MAIN}`;
+  }
   if (def.kind === 'effect') {
     // Effects see uv with y pointing up, like transitions.
     return `${head}
@@ -473,7 +559,7 @@ uniform vec2 u_size;
 uniform float u_time;
 uniform int u_flipSrc;
 vec4 src(vec2 uv) { return texture(u_src, vec2(uv.x, u_flipSrc == 1 ? uv.y : 1.0 - uv.y)); }
-${defines}
+${usesBeat(def) ? BEAT_GLSL : ''}${defines}
 #line 1
 ${def.glsl}
 void main() { outColor = effect(vec2(v_uv.x, u_flipSrc == 1 ? v_uv.y : 1.0 - v_uv.y)); }`;
@@ -494,6 +580,9 @@ ${defines}
 ${def.glsl}
 void main() { outColor = transition(v_uv); }`;
 }
+
+/** u_beat of an effect that has no beat to follow. */
+const NO_BEAT_UNIFORM = [1000, 0.5, 0, 0];
 
 function hashString(s: string): number {
   let h = 2166136261;
@@ -517,15 +606,20 @@ interface FxProgram {
   to: WebGLUniformLocation | null;
   progress: WebGLUniformLocation | null;
   ratio: WebGLUniformLocation | null;
+  beat: WebGLUniformLocation | null;
+  /** Padded effect passes only (null otherwise): see fxSource. */
+  padSrc: WebGLUniformLocation | null;
+  padDst: WebGLUniformLocation | null;
+  padPx: WebGLUniformLocation | null;
 }
 
 const UNIFORMS = [
   'u_matrix', 'u_uvRect', 'u_tex', 'u_solid', 'u_color', 'u_texel', 'u_blur', 'u_lod', 'u_sharpen', 'u_opacity',
   'u_adj1', 'u_adj2', 'u_adj3', 'u_colorize', 'u_fade', 'u_keyOn', 'u_keyColor', 'u_keyParams',
-  'u_maskType', 'u_mask', 'u_resolution', 'u_aspect',
+  'u_maskType', 'u_mask', 'u_resolution', 'u_aspect', 'u_boxMaskType', 'u_boxMask', 'u_boxAspect',
   'u_localRect', 'u_lut', 'u_lutParams', 'u_shape', 'u_shapeA', 'u_shapeB',
   'u_lift', 'u_gamma', 'u_gain',
-  'u_curves', 'u_curvesOn', 'u_hslOn', 'u_hsl', 'u_blendMode', 'u_backdrop',
+  'u_curves', 'u_curvesOn', 'u_hslOn', 'u_hsl', 'u_blendMode', 'u_backdrop', 'u_picRect',
 ] as const;
 
 /** Blend modes done in the shader against a copy of the backdrop (others use blendFunc). */
@@ -648,6 +742,8 @@ export class Compositor {
   private nextSlot = 0;
   private frameNo = 0;
   private lost = false;
+  /** The GPU's largest texture side: caps the margin of padded effect passes (0 = never pad). */
+  private readonly maxTex: number;
 
   constructor(readonly canvas: HTMLCanvasElement, opts: { preserve?: boolean } = {}) {
     const gl = canvas.getContext('webgl2', {
@@ -661,6 +757,7 @@ export class Compositor {
     });
     if (!gl) throw new Error('WebGL2 is not available');
     this.gl = gl;
+    this.maxTex = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       this.lost = true;
@@ -812,11 +909,107 @@ export class Compositor {
 
   render(items: DrawItem[], frame: FrameInfo): void {
     if (this.lost) return;
+    this.frameNo++;
+    this.draw(items, frame);
+  }
+
+  /**
+   * Draws a frame as the mean of several passes: the samples of a motion blur
+   * (see engine/motion.ts). Sources are uploaded once; each pass is composited
+   * as usual and added to a float buffer, whose mean ends up on the canvas.
+   */
+  renderBlurred(passes: DrawItem[][], frame: FrameInfo): void {
+    if (this.lost || passes.length === 0) return;
+    if (passes.length === 1 || !this.ensureSum()) {
+      this.render(passes[passes.length >> 1], frame);
+      return;
+    }
     const gl = this.gl;
     this.frameNo++;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    for (let k = 0; k < passes.length; k++) {
+      this.draw(passes[k], frame);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.sampleTex);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sumFbo);
+      gl.viewport(0, 0, w, h);
+      if (k === 0) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(this.sumProgram);
+      gl.uniform1f(this.sumWeight, 1 / passes.length);
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, w, h);
+    gl.disable(gl.BLEND);
+    gl.bindTexture(gl.TEXTURE_2D, this.sumTex);
+    gl.useProgram(this.sumProgram);
+    gl.uniform1f(this.sumWeight, 1);
+    gl.bindVertexArray(this.vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindVertexArray(null);
+  }
+
+  private sumProgram: WebGLProgram | null = null;
+  private sumWeight: WebGLUniformLocation | null = null;
+  private sumTex: WebGLTexture | null = null;
+  private sumFbo: WebGLFramebuffer | null = null;
+  private sampleTex: WebGLTexture | null = null;
+  private sumSize = { w: 0, h: 0 };
+  /** null until tried; false where the GPU cannot draw into float textures. */
+  private sumOk: boolean | null = null;
+
+  /** Prepares the buffers motion blur adds its samples into; false when they are not available. */
+  private ensureSum(): boolean {
+    const gl = this.gl;
+    if (this.sumOk === false) return false;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    if (this.sumOk && this.sumSize.w === w && this.sumSize.h === h) return true;
+    if (this.sumOk === null && !gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) return (this.sumOk = false);
+    if (!this.sumProgram) {
+      this.sumProgram = link(gl, FULL_VS, SUM_FS);
+      gl.useProgram(this.sumProgram);
+      gl.uniform1i(gl.getUniformLocation(this.sumProgram, 'u_tex'), 0);
+      this.sumWeight = gl.getUniformLocation(this.sumProgram, 'u_w');
+      gl.useProgram(null);
+    }
+    this.sumTex ??= newTexture(gl);
+    gl.bindTexture(gl.TEXTURE_2D, this.sumTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    this.sumFbo ??= gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sumFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.sumTex, 0);
+    const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (!complete) return (this.sumOk = false);
+    this.sampleTex ??= newTexture(gl);
+    gl.bindTexture(gl.TEXTURE_2D, this.sampleTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    // RGB: the canvas has no alpha, and copyTexSubImage2D needs matching channels.
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
+    this.sumSize = { w, h };
+    return (this.sumOk = true);
+  }
+
+  /** One composited pass onto the canvas. */
+  private draw(items: DrawItem[], frame: FrameInfo): void {
+    const gl = this.gl;
     // Upload/convert sources and run effect stacks first: those passes use
     // their own framebuffers and programs.
     this.processed.clear();
+    this.processedPad.clear();
     for (const item of items) {
       if (item.source.kind === 'color' || item.source.kind === 'adjust') continue;
       if (item.source.kind === 'generator') {
@@ -912,17 +1105,19 @@ export class Compositor {
   // Shader effects and transitions (built-ins and mods share this path)
 
   private readonly processed = new Map<DrawItem, WebGLTexture>();
+  /** Texels of transparent margin around a processed picture whose effects drew past it (absent: none). */
+  private readonly processedPad = new Map<DrawItem, number>();
   private readonly fxPrograms = new Map<string, FxProgram | null>();
   private readonly fxTargets = new Map<string, { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number; lastUsed: number }>();
   private readonly fxParams = new Float32Array(MAX_FX_PARAMS);
 
-  private fxProgram(def: FxDef): FxProgram | null {
-    const key = `${def.id}:${def.glsl.length}:${hashString(def.glsl)}:${def.params.map((p) => p.id).join(',')}`;
+  private fxProgram(def: FxDef, padded = false, keepMargin = false): FxProgram | null {
+    const key = `${def.id}:${def.glsl.length}:${hashString(def.glsl)}:${def.params.map((p) => p.id).join(',')}${padded ? (keepMargin ? ':keep' : ':pad') : ''}`;
     if (this.fxPrograms.has(key)) return this.fxPrograms.get(key)!;
     const gl = this.gl;
     let result: FxProgram | null = null;
     try {
-      const prog = link(gl, FULL_VS, fxSource(def));
+      const prog = link(gl, FULL_VS, fxSource(def, padded, padded && keepMargin));
       const u = (n: string) => gl.getUniformLocation(prog, n);
       result = {
         prog,
@@ -937,6 +1132,10 @@ export class Compositor {
         ratio: u('u_ratio'),
         colorA: u('u_colorA'),
         colorB: u('u_colorB'),
+        beat: u('u_beat'),
+        padSrc: padded ? u('kd_padSrc') : null,
+        padDst: padded ? u('kd_padDst') : null,
+        padPx: padded ? u('kd_padPx') : null,
       };
     } catch (e) {
       reportFxError(def.id, e instanceof Error ? e.message : String(e));
@@ -999,30 +1198,60 @@ export class Compositor {
     return this.runEffects(item, entry.tex, Math.max(1, entry.width), Math.max(1, entry.height), false);
   }
 
-  /** `bottomUp` marks textures whose first row is the image bottom (canvas copies). */
+  /**
+   * `bottomUp` marks textures whose first row is the image bottom (canvas copies). From the first
+   * effect that draws past the picture (an outline, see effectReach) on, passes draw into a
+   * transparent margin around it, whose width processedPad keeps; those effects still see the
+   * picture's own uv and u_size, and one that does not reach out itself leaves the margin as it
+   * found it. Earlier passes, and every pass of a stack with nothing reaching out or of an
+   * adjustment layer (bottomUp), run as they always have. Passes draw into two targets in turn,
+   * counted by the passes that ran: an effect that cannot compile is skipped without making the
+   * next one draw into the texture it reads.
+   */
   private runEffects(item: DrawItem, input: WebGLTexture, w: number, h: number, bottomUp: boolean): WebGLTexture {
     const gl = this.gl;
     let tex = input;
+    const reach = item.effects.map((fx) => effectReach(fx.def, fx.params));
+    const first = bottomUp ? -1 : reach.findIndex((r) => r > 0);
+    const pad = first < 0 ? 0 : effectMargin(reach.slice(first).reduce((a, b) => a + b, 0), w, h, this.maxTex);
+    // The margin of the current input (none until a padded pass has run), and the passes run so far
+    // without a margin and with one (all of the first kind come before the second).
+    let inPad = 0;
+    let flat = 0;
+    let runs = 0;
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.vao);
     gl.activeTexture(gl.TEXTURE0);
     item.effects.forEach((fx, i) => {
-      const prog = this.fxProgram(fx.def);
+      const padded = pad > 0 && i >= first;
+      const prog = this.fxProgram(fx.def, padded, reach[i] === 0);
       if (!prog) return;
-      const target = this.fxTarget(`${item.plan.clip.id}#${i % 2}`, w, h);
+      const tw = padded ? w + 2 * pad : w;
+      const th = padded ? h + 2 * pad : h;
+      const target = this.fxTarget(padded ? `${item.plan.clip.id}#p${runs++ % 2}` : `${item.plan.clip.id}#${flat++ % 2}`, tw, th);
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
-      gl.viewport(0, 0, w, h);
+      gl.viewport(0, 0, tw, th);
       gl.useProgram(prog.prog);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1i(prog.src, 0);
       gl.uniform1i(prog.flip, bottomUp ? 1 : 0);
       gl.uniform2f(prog.size, w, h);
-      gl.uniform1f(prog.time, item.time);
+      if (padded) {
+        const iw = w + 2 * inPad;
+        const ih = h + 2 * inPad;
+        gl.uniform4f(prog.padSrc, w / iw, h / ih, inPad / iw, inPad / ih);
+        gl.uniform4f(prog.padDst, tw / w, th / h, -pad / w, -pad / h);
+        gl.uniform2f(prog.padPx, iw, ih);
+        inPad = pad;
+      }
+      gl.uniform1f(prog.time, fx.time ?? item.time);
+      if (prog.beat) gl.uniform4fv(prog.beat, fx.beat ?? NO_BEAT_UNIFORM);
       this.setFxParams(prog.params, fx.params);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       tex = target.tex;
     });
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (inPad > 0) this.processedPad.set(item, inPad);
     return tex;
   }
 
@@ -1111,6 +1340,10 @@ export class Compositor {
       gl.bindTexture(gl.TEXTURE_2D, this.processed.get(item) ?? entry.tex);
     }
     const hasMips = !!entry && entry.mips && !this.processed.has(item);
+    // Effects that drew past the picture left it in a transparent margin (see runEffects): the
+    // layer then covers the margin too. Content, crop, masks and the box stay the picture's own.
+    const pad = entry ? this.processedPad.get(item) ?? 0 : 0;
+    const padded = entry && pad > 0 ? paddedRect(content, crop, clip.transform.flipH, clip.transform.flipV, Math.max(1, entry.width), Math.max(1, entry.height), pad) : null;
 
     const rad = (plan.rotation * Math.PI) / 180;
     const cos = Math.cos(rad);
@@ -1118,17 +1351,26 @@ export class Compositor {
     const proj = mat(2 / W, 0, 0, -2 / H, -1, 1);
     const place = mat(cos, sin, -sin, cos, W / 2 + plan.x, H / 2 + plan.y);
     const scale = mat(plan.scale, 0, 0, plan.scale, 0, 0);
-    const quad = mat(x1 - x0, 0, 0, y1 - y0, x0, y0);
+    const [qx0, qy0, qx1, qy1] = padded ? padded.quad : [x0, y0, x1, y1];
+    const quad = mat(qx1 - qx0, 0, 0, qy1 - qy0, qx0, qy0);
     gl.uniformMatrix3fv(L.u_matrix, false, mul(mul(proj, place), mul(scale, quad)));
 
-    let u0 = crop.left;
-    let u1 = 1 - crop.right;
-    let v0 = crop.top;
-    let v1 = 1 - crop.bottom;
-    gl.uniform4f(L.u_localRect, u0, v0, u1, v1);
-    if (clip.transform.flipH) [u0, u1] = [1 - crop.left, crop.right];
-    if (clip.transform.flipV) [v0, v1] = [1 - crop.top, crop.bottom];
-    gl.uniform4f(L.u_uvRect, u0, v0, u1, v1);
+    if (padded) {
+      gl.uniform4f(L.u_localRect, ...padded.local);
+      gl.uniform4f(L.u_uvRect, ...padded.uv);
+      gl.uniform4f(L.u_picRect, ...padded.pic);
+    } else {
+      let u0 = crop.left;
+      let u1 = 1 - crop.right;
+      let v0 = crop.top;
+      let v1 = 1 - crop.bottom;
+      gl.uniform4f(L.u_localRect, u0, v0, u1, v1);
+      if (clip.transform.flipH) [u0, u1] = [1 - crop.left, crop.right];
+      if (clip.transform.flipV) [v0, v1] = [1 - crop.top, crop.bottom];
+      gl.uniform4f(L.u_uvRect, u0, v0, u1, v1);
+      // Without a margin the picture is the uv.
+      gl.uniform4f(L.u_picRect, u0, v0, u1, v1);
+    }
 
     const shape = clip.mask;
     if (shape && shape.shape !== 'none') {
@@ -1169,7 +1411,8 @@ export class Compositor {
     }
     gl.uniform1f(L.u_blur, blurTexels);
     gl.uniform1f(L.u_lod, lod);
-    gl.uniform2f(L.u_texel, entry ? 1 / Math.max(1, entry.width) : 0, entry ? 1 / Math.max(1, entry.height) : 0);
+    if (padded) gl.uniform2f(L.u_texel, ...padded.texel);
+    else gl.uniform2f(L.u_texel, entry ? 1 / Math.max(1, entry.width) : 0, entry ? 1 / Math.max(1, entry.height) : 0);
     gl.uniform1f(L.u_sharpen, (a.sharpen / 100) * 1.5);
     gl.uniform1f(L.u_opacity, plan.opacity);
     gl.uniform4f(L.u_adj1, a.exposure / 50, (a.brightness / 100) * 0.3, a.contrast / 100, a.saturation / 100);
@@ -1198,6 +1441,19 @@ export class Compositor {
       else gl.uniform4f(L.u_mask, m.cx, m.cy, m.progress, m.feather);
     } else {
       gl.uniform1i(L.u_maskType, 0);
+    }
+    // An in/out animation's wipe or iris runs across the visible box (set on every draw: uniforms persist),
+    // the margin an outline drew into included, as u_localRect is.
+    const bm = plan.boxMask;
+    if (bm) {
+      const boxAspect = (qx1 - qx0) / (qy1 - qy0);
+      const box = inBox(bm, boxAspect);
+      gl.uniform1i(L.u_boxMaskType, box.kind === 'linear' ? 1 : 2);
+      if (box.kind === 'linear') gl.uniform4f(L.u_boxMask, box.dirX, box.dirY, box.offset, box.feather);
+      else gl.uniform4f(L.u_boxMask, box.cx, box.cy, box.radius, box.feather);
+      gl.uniform1f(L.u_boxAspect, boxAspect);
+    } else {
+      gl.uniform1i(L.u_boxMaskType, 0);
     }
 
     gl.activeTexture(gl.TEXTURE4);
@@ -1321,6 +1577,22 @@ export class Compositor {
     if (e) e.version = null;
   }
 
+  /**
+   * Drops a cached texture, so nothing is drawn from it any more: a video element that has no frame yet
+   * (readyState < 2) then draws nothing instead of the last frame uploaded under that key.
+   */
+  forget(key: string): void {
+    const e = this.textures.get(key);
+    if (!e) return;
+    this.deleteEntry(e);
+    this.textures.delete(key);
+  }
+
+  /** forget() for every cached texture whose key starts with one of these prefixes (e.g. 'v:', 'i:'). */
+  forgetAll(...prefixes: string[]): void {
+    for (const key of [...this.textures.keys()]) if (prefixes.some((p) => key.startsWith(p))) this.forget(key);
+  }
+
   private ensureReadbackTargets(w: number, h: number): void {
     const gl = this.gl;
     if (this.frameTex && this.readbackSize.w === w && this.readbackSize.h === h) return;
@@ -1429,6 +1701,12 @@ export class Compositor {
     this.lutTextures.clear();
     if (this.frameTex) gl.deleteTexture(this.frameTex);
     if (this.adjCopy) gl.deleteTexture(this.adjCopy);
+    if (this.sumTex) gl.deleteTexture(this.sumTex);
+    if (this.sampleTex) gl.deleteTexture(this.sampleTex);
+    if (this.sumFbo) gl.deleteFramebuffer(this.sumFbo);
+    this.sumTex = this.sampleTex = null;
+    this.sumFbo = null;
+    this.sumOk = null;
     this.adjCopy = null;
     if (this.packTex) gl.deleteTexture(this.packTex);
     if (this.packFbo) gl.deleteFramebuffer(this.packFbo);

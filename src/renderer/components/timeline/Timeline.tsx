@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { Draft } from 'immer';
 import { clearRange, insertClip, trimBounds, trimEndTo, trimStartTo } from '../../core/edit';
 import { edgePartners, insertGap, oneGroup, pairedLinks, partnersOf, withPartners } from '../../core/links';
-import { clipAtTime, clipEnd, displayTracks, findClip, mediaMap, projectDuration, tracksOfKind } from '../../core/project';
+import { clipAtTime, clipEnd, displayTracks, findClip, isTimeBased, mediaMap, projectDuration, tracksOfKind } from '../../core/project';
 import { clipHasAudio } from '../../core/scene';
 import { clamp, snapToFrame } from '../../core/time';
 import type { Clip, Project, ShapeKind, Track } from '../../core/types';
@@ -62,6 +62,9 @@ import { defaultAdjust, defaultChroma, defaultWheels } from '../../core/project'
 import { ClipView, FadeGlyph, HEADER_W, PlayheadLine, RulerCanvas, RulerPlayhead, TrackHeader, trackHeight, TYPE_ICON } from './parts';
 import { DND } from '../dnd';
 import { openDynamic } from '../DynamicDialog';
+import { beatPoints, beatsApart } from '../../core/rhythm';
+import { clearBeats } from '../../store/beats';
+import { findBeatsShown, isFindingBeats } from '../BeatControls';
 import { setPrefs, usePrefs } from '../../store/prefs';
 import { shortcutLabel, withShortcut } from '../../keymap';
 
@@ -74,6 +77,18 @@ function firstVideoSelected(): boolean {
 }
 
 const SNAP_PX = 9;
+/**
+ * Beats pull edges, fade ends, markers and drops only while they are at least this far
+ * apart on screen (px); closer, only every 2nd, 4th or 8th beat of a clip does, or none,
+ * and where beats still come closer (a speed curve's fast part, two songs at once) only
+ * those this far from the one before (10 % less, rhythm.UNEVEN_BEATS: the analysis finds
+ * beats a little uneven). So one clip's evenly spaced beats pull at most 80 % of positions,
+ * and any beats (of several clips, of a speed curve's fast part, uneven ones) never more
+ * than 89 %. The radius stays SNAP_PX.
+ */
+const BEAT_GAP_EDGE = 2.5 * SNAP_PX;
+/** The same for the playhead on the ruler: one clip's evenly spaced beats pull it over at most half of the ruler, any beats never over 56 %. */
+const BEAT_GAP_RULER = 4 * SNAP_PX;
 
 const MARKER_COLORS: { color: string; label: I18nKey }[] = [
   { color: '#ffb300', label: 'marker.yellow' },
@@ -84,9 +99,18 @@ const MARKER_COLORS: { color: string; label: I18nKey }[] = [
   { color: '#ffffff', label: 'marker.white' },
 ];
 
-function snapPoints(p: Project, exclude: Set<string>, playhead: number): number[] {
+/**
+ * Times an edge or the playhead sticks to. Beats only as far apart as `beatGap` px allows at
+ * `pps`: each clip's thinned by beat number (beatPoints), then none much closer than `beatGap`
+ * to the one before (beatsApart).
+ */
+function snapPoints(p: Project, exclude: Set<string>, playhead: number, pps: number, beatGap = BEAT_GAP_EDGE): number[] {
   const pts = [0, playhead];
   for (const m of p.markers) pts.push(m.time);
+  if (usePrefs.getState().snapBeats) {
+    // A loop, not push(...): spreading a long grid into arguments overflows the stack.
+    for (const time of beatsApart(beatPoints(p, exclude, { pps, minPx: beatGap }), beatGap / pps)) pts.push(time);
+  }
   for (const tr of p.tracks) {
     for (const c of tr.clips) {
       if (exclude.has(c.id)) continue;
@@ -149,6 +173,48 @@ function tip(text: string, command: string): string {
 
 function kindIndex(p: Project, track: Track): number {
   return tracksOfKind(p, track.kind).findIndex((tr) => tr.id === track.id);
+}
+
+/** A run of speed-ramp pieces on one track, drawn as one clip. */
+export interface RampRun {
+  ids: string[];
+  start: number;
+  end: number;
+  /** The first piece (its type and name label the run). */
+  clip: Clip;
+}
+
+/**
+ * Pieces of one speed ramp (0.4 ramps: clips with the same link, side by side on a track) are drawn as one
+ * clip: `joins` flattens the pieces' inner edges and `runs` gives each ramp one frame and label. Only clips
+ * that play their source in time are pieces: stills never form a ramp, not even the linked pieces of a
+ * template's ramp slot filled with a photo (its pictures, nor the sound pieces of a 0.4 ramp that carried
+ * split-off sound, which then play the photo). An empty slot keeps its kind, so its ramp is still drawn.
+ */
+export function rampRuns(project: Project): { joins: Map<string, { l: boolean; r: boolean }>; runs: Map<string, RampRun[]> } {
+  const joins = new Map<string, { l: boolean; r: boolean }>();
+  const runs = new Map<string, RampRun[]>();
+  const tol = 0.5 / project.settings.fps;
+  const media = mediaMap(project);
+  const timed = (c: Clip) => isTimeBased(c) && media.get(c.mediaId ?? '')?.kind !== 'image';
+  const joined = (a: Clip | undefined, b: Clip | undefined) =>
+    !!a && !!b && !!a.link && a.link === b.link && timed(a) && timed(b) && Math.abs(clipEnd(a) - b.start) <= tol;
+  for (const tr of project.tracks) {
+    const list = [...tr.clips].sort((a, b) => a.start - b.start);
+    list.forEach((c, i) => {
+      const l = joined(list[i - 1], c);
+      const r = joined(c, list[i + 1]);
+      if (!l && !r) return;
+      joins.set(c.id, { l, r });
+      const own = runs.get(tr.id) ?? [];
+      if (!l) own.push({ ids: [], start: c.start, end: clipEnd(c), clip: c });
+      const run = own[own.length - 1];
+      run.ids.push(c.id);
+      run.end = clipEnd(c);
+      runs.set(tr.id, own);
+    });
+  }
+  return { joins, runs };
 }
 
 type DragState =
@@ -216,31 +282,8 @@ export function Timeline() {
   const media = useMemo(() => mediaMap(project), [project]);
   const selSet = useMemo(() => new Set(selection), [selection]);
   const paired = useMemo(() => pairedLinks(project), [project]);
-  // Pieces of one speed ramp (same link, side by side on a track) are drawn as one clip:
-  // `joins` flattens the pieces' inner edges and `runs` gives each ramp one frame and label.
-  const { joins, runs } = useMemo(() => {
-    const joins = new Map<string, { l: boolean; r: boolean }>();
-    const runs = new Map<string, { ids: string[]; start: number; end: number; clip: Clip }[]>();
-    const tol = 0.5 / project.settings.fps;
-    for (const tr of project.tracks) {
-      const list = [...tr.clips].sort((a, b) => a.start - b.start);
-      list.forEach((c, i) => {
-        const prev = list[i - 1];
-        const next = list[i + 1];
-        const l = !!c.link && !!prev && prev.link === c.link && Math.abs(clipEnd(prev) - c.start) <= tol;
-        const r = !!c.link && !!next && next.link === c.link && Math.abs(clipEnd(c) - next.start) <= tol;
-        if (!l && !r) return;
-        joins.set(c.id, { l, r });
-        const own = runs.get(tr.id) ?? [];
-        if (!l) own.push({ ids: [], start: c.start, end: clipEnd(c), clip: c });
-        const run = own[own.length - 1];
-        run.ids.push(c.id);
-        run.end = clipEnd(c);
-        runs.set(tr.id, own);
-      });
-    }
-    return { joins, runs };
-  }, [project]);
+  // Pieces of one speed ramp (same link, side by side on a track) are drawn as one clip (rampRuns).
+  const { joins, runs } = useMemo(() => rampRuns(project), [project]);
   const hasClips = project.tracks.some((tr) => tr.clips.length > 0);
 
   useLayoutEffect(() => {
@@ -308,17 +351,18 @@ export function Timeline() {
   const onRulerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     player.pause();
-    const seekTo = (x: number) => {
+    // Alt scrubs without snapping, as it moves and trims; pressed or let go mid-scrub, it counts from the next move.
+    const seekTo = (x: number, free: boolean) => {
       const s = useEditor.getState();
       let tt = timeAt(x);
-      if (s.snapping) {
-        const { delta } = snapDelta([tt], snapPoints(s.project, new Set(), -1), SNAP_PX / pps);
+      if (s.snapping && !free) {
+        const { delta } = snapDelta([tt], snapPoints(s.project, new Set(), -1, pps, BEAT_GAP_RULER), SNAP_PX / pps);
         tt += delta;
       }
       player.seek(tt);
     };
-    seekTo(e.clientX);
-    const move = (ev: PointerEvent) => seekTo(ev.clientX);
+    seekTo(e.clientX, e.altKey);
+    const move = (ev: PointerEvent) => seekTo(ev.clientX, ev.altKey);
     const up = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
@@ -374,7 +418,7 @@ export function Timeline() {
     snap: (time, exclude) => {
       const s = useEditor.getState();
       if (!s.snapping) return { time, at: null };
-      const { delta, at } = snapDelta([time], snapPoints(s.project, exclude, s.playhead), SNAP_PX / s.pxPerSec);
+      const { delta, at } = snapDelta([time], snapPoints(s.project, exclude, s.playhead, s.pxPerSec), SNAP_PX / s.pxPerSec);
       return { time: time + delta, at };
     },
   });
@@ -510,7 +554,7 @@ export function Timeline() {
     const len0 = side === 'in' ? clip.fadeIn : clip.fadeOut;
     const room = (c: Clip) => Math.max(0, c.duration - (side === 'in' ? c.fadeOut : c.fadeIn));
     const max = Math.min(...ids.map((id) => room(findClip(base, id)?.clip ?? clip)));
-    const points = snapPoints(base, new Set(ids), s.playhead);
+    const points = snapPoints(base, new Set(ids), s.playhead, s.pxPerSec);
     let moved = false;
     const onMove = (ev: PointerEvent) => {
       if (!moved && Math.abs(ev.clientX - x0) < 2) return;
@@ -588,7 +632,7 @@ export function Timeline() {
         if (minStart + dt < 0) dt = -minStart;
         let at: number | null = null;
         if (state.snapping && !ev.altKey) {
-          const snap = snapDelta([minStart + dt, maxEnd + dt], snapPoints(st.base, new Set(st.ids), state.playhead), threshold);
+          const snap = snapDelta([minStart + dt, maxEnd + dt], snapPoints(st.base, new Set(st.ids), state.playhead, state.pxPerSec), threshold);
           dt += snap.delta;
           at = snap.at;
         }
@@ -633,7 +677,7 @@ export function Timeline() {
         let edge = st.side === 'l' ? f.clip.start + dt : clipEnd(f.clip) + dt;
         let at: number | null = null;
         if (state.snapping && !ev.altKey) {
-          const snap = snapDelta([edge], snapPoints(st.base, new Set(st.ids), state.playhead), threshold);
+          const snap = snapDelta([edge], snapPoints(st.base, new Set(st.ids), state.playhead, state.pxPerSec), threshold);
           edge += snap.delta;
           at = snap.at;
         }
@@ -686,7 +730,7 @@ export function Timeline() {
       if (m) m.time = time;
     };
     // The playhead follows the marker, so it is not a snap point here.
-    const points = snapPoints(base, new Set(), -1).concat(base.markers.filter((m) => m.id !== id).map((m) => m.time));
+    const points = snapPoints(base, new Set(), -1, useEditor.getState().pxPerSec).concat(base.markers.filter((m) => m.id !== id).map((m) => m.time));
     const onMove = (ev: PointerEvent) => {
       if (!moved && Math.abs(ev.clientX - x0) < 3) return;
       moved = true;
@@ -783,7 +827,9 @@ export function Timeline() {
       items.push({ label: t('link.link'), shortcut: sc('linkClips'), onClick: () => linkClips(selection) });
     }
     if (clip.type !== 'audio') items.push({ label: `⚡ ${t('dyn.title')}…`, onClick: () => openDynamic(clip.type === 'video' ? 'ramp' : 'camera') });
-    if (clip.type === 'video') items.push({ label: t('tool.freeze'), shortcut: sc('freeze'), onClick: () => void freezeFrame() });
+    if (clip.type === 'video') {
+      items.push({ label: t('tool.freeze'), shortcut: sc('freeze'), onClick: () => void freezeFrame() }, { label: `✨ ${t('ai.heroTitle')}…`, onClick: () => openDialog('ai-hero') });
+    }
     if (clip.type === 'video' || clip.type === 'audio') items.push({ label: t('tool.reverse'), shortcut: sc('reverse'), onClick: () => void reverseClip(clip.id) });
     if (clip.type === 'video') {
       items.push(
@@ -798,6 +844,12 @@ export function Timeline() {
         { label: `${t('enh.beats')}…`, onClick: () => openDialog('beats') },
         { label: `${t('enh.duck')}…`, onClick: () => openDialog('duck') },
       );
+      const sound = clip.mediaId ? s.project.media.find((m) => m.id === clip.mediaId) : undefined;
+      if (sound?.path) {
+        // While its beat is being found, the item waits: a removal then would be undone when the search ends.
+        const finding = isFindingBeats(sound.id);
+        items.push(sound.beats ? { label: t('beat.remove'), onClick: () => clearBeats(sound.id), disabled: finding } : { label: t('beat.find'), onClick: () => void findBeatsShown(sound.id), disabled: finding });
+      }
     }
     if (clip.type === 'video' || clip.type === 'image') items.push({ label: `✨ ${t('ai.bgTitle')}…`, onClick: () => openDialog('ai-bg') });
     if (hasAudio || clip.type === 'audio') items.push({ label: `✨ ${t('ai.subsTitle')}…`, onClick: () => openDialog('ai-subs') });
@@ -862,7 +914,7 @@ export function Timeline() {
     const fps = s.project.settings.fps;
     let time = snapToFrame(timeAt(e.clientX), fps);
     if (s.snapping) {
-      const { delta } = snapDelta([time], snapPoints(s.project, new Set(), s.playhead), SNAP_PX / pps);
+      const { delta } = snapDelta([time], snapPoints(s.project, new Set(), s.playhead, pps), SNAP_PX / pps);
       time = snapToFrame(time + delta, fps);
     }
     const dt = e.dataTransfer;

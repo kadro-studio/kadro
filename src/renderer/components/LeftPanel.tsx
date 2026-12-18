@@ -34,6 +34,7 @@ import {
 import type { ShapeKind } from '../core/types';
 import { toast, useEditor, type LeftTab } from '../store/editor';
 import { createEditingProxy, importFiles, importViaDialog, relinkMedia, removeEditingProxy, removeMedia } from '../store/media';
+import { failReasonTitle } from '../store/readFail';
 import { openContextMenu, type MenuEntry } from '../ui/ContextMenu';
 import { Icon, type IconName } from '../ui/Icon';
 import { DND } from './dnd';
@@ -237,7 +238,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
       }}
       onDoubleClick={() => status !== 'missing' && addMediaClip(m.id)}
       onContextMenu={menu}
-      title={`${m.name}\n${m.width ? `${m.width}×${m.height} · ` : ''}${formatBytes(m.size)}\n${m.path}`}
+      title={`${m.name}\n${m.width ? `${m.width}×${m.height} · ` : ''}${formatBytes(m.size, t)}\n${m.path}`}
     >
       <div className={`media-thumb ${m.kind === 'audio' ? 'audio' : ''}`} style={thumbStyle}>
         {!rt?.thumb && <Icon name={icon} size={28} />}
@@ -268,7 +269,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
         <div className="media-name">{m.name}</div>
         <div className="media-meta">
           <span>{m.kind === 'audio' ? t('media.audio') : m.width ? `${m.width}×${m.height}` : ''}</span>
-          {m.kind === 'video' && <span>{Math.round(m.fps * 100) / 100} fps</span>}
+          {m.kind === 'video' && <span>{t('common.fps', { fps: Math.round(m.fps * 100) / 100 })}</span>}
         </div>
       </div>
       {status === 'proxying' && (
@@ -293,7 +294,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
         </div>
       )}
       {status === 'error' && (
-        <div className="media-status error" title={rt?.error ?? ''}>
+        <div className="media-status error" title={rt?.error ? failReasonTitle(rt.error) : ''}>
           <div>
             <Icon name="alert" size={16} />
             <div>{t('media.error')}</div>

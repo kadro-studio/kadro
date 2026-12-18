@@ -1,30 +1,49 @@
 import { useRef, useState } from 'react';
-import { autoSubtitles, removeBackground, type CancelFlag } from '../ai/tasks';
+import { autoSubtitles, freezeCutout, removeBackground, type CancelFlag } from '../ai/tasks';
 import { ASR_LANGUAGES, ASR_MODELS, MATTE_MODEL, type AiProgress } from '../ai/protocol';
+import { oneGroup } from '../core/links';
 import { findClip, mediaMap } from '../core/project';
 import { clipHasAudio } from '../core/scene';
+import type { Clip, Project } from '../core/types';
 import { useT, type I18nKey } from '../i18n';
 import { toast, useEditor } from '../store/editor';
+import { errText } from '../store/media';
 import { Icon } from '../ui/Icon';
 import { Modal } from './Modal';
 
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
+/**
+ * The clip a one-clip tool takes from the selection: the selected clip, or, with linking on, the first
+ * one `fits` of one linked group: a click on a video with sound selects the picture with its sound
+ * (AC2-tools#3, as Ctrl+R takes it).
+ */
+function selectedOne(p: Project, selection: string[], linking: boolean, fits: (c: Clip) => boolean): Clip | null {
+  if (selection.length !== 1 && !(linking && oneGroup(p, selection))) return null;
+  for (const id of selection) {
+    const c = findClip(p, id)?.clip;
+    if (c && fits(c)) return c;
+  }
+  return null;
 }
 
-function ProgressView({ p }: { p: AiProgress | null }) {
+/**
+ * The bar and its label show one value: whole percents rounded down, «100%» only once the stage is done
+ * and never while «Cancel» can still stop the work (`stoppable`: then 99% at most), as the enhancement
+ * dialog does (AC2-media#2).
+ */
+function ProgressView({ p, stoppable = false }: { p: AiProgress | null; stoppable?: boolean }) {
   const t = useT();
   if (!p) return null;
   const label =
     p.stage === 'download' ? t('ai.downloading', { file: p.file ?? '' }) : p.stage === 'frames' ? t('ai.processing', { at: p.file ?? '' }) : t('ai.running');
+  const percent = !(p.progress > 0) ? 0 : p.progress >= 1 && !stoppable ? 100 : Math.min(99, Math.floor(p.progress * 100 + 1e-9));
   return (
     <div className="export-status">
       <div className={`progress ${p.stage === 'run' ? 'indeterminate' : ''}`}>
-        <div style={{ width: `${Math.round(p.progress * 100)}%` }} />
+        <div style={{ width: `${percent}%` }} />
       </div>
       <div className="line">
         <span>{label}</span>
-        <span>{p.stage !== 'run' ? `${Math.round(p.progress * 100)}%` : ''}</span>
+        <span>{p.stage !== 'run' ? `${percent}%` : ''}</span>
       </div>
     </div>
   );
@@ -33,8 +52,8 @@ function ProgressView({ p }: { p: AiProgress | null }) {
 export function SubtitlesDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
   const selected = useEditor((s) => {
-    const f = s.selection.length === 1 ? findClip(s.project, s.selection[0]) : null;
-    return f && clipHasAudio(f.clip, mediaMap(s.project)) ? f.clip : null;
+    const media = mediaMap(s.project);
+    return selectedOne(s.project, s.selection, s.linking, (c) => clipHasAudio(c, media));
   });
   const [model, setModel] = useState<string>(ASR_MODELS[1].id);
   const [lang, setLang] = useState<string>('russian');
@@ -105,7 +124,7 @@ export function SubtitlesDialog({ onClose }: { onClose: () => void }) {
           <select className="select" value={model} disabled={running} onChange={(e) => setModel(e.target.value)}>
             {ASR_MODELS.map((m) => (
               <option key={m.id} value={m.id}>
-                {t(m.key as I18nKey)} (~{m.size} MB)
+                {t(m.key as I18nKey)} (~{t('storage.mb', { n: m.size })})
               </option>
             ))}
           </select>
@@ -120,16 +139,78 @@ export function SubtitlesDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** Freeze frame with the person cut out of it (the AI model lifts them from the frame under the playhead). */
+export function FreezeHeroDialog({ onClose }: { onClose: () => void }) {
+  const t = useT();
+  const [seconds, setSeconds] = useState(2);
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<AiProgress | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const start = async () => {
+    setRunning(true);
+    setError(null);
+    setProgress({ stage: 'run', progress: 0 });
+    try {
+      if (await freezeCutout(setProgress, seconds)) {
+        toast(t('ai.heroDone'), 'success');
+        onClose();
+      }
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={t('ai.heroTitle')}
+      onClose={running ? undefined : onClose}
+      footer={
+        <>
+          <button className="btn" onClick={onClose} disabled={running}>
+            {t('common.cancel')}
+          </button>
+          <button className="btn primary" onClick={() => void start()} disabled={running}>
+            <Icon name="sparkles" size={16} />
+            {t('ai.start')}
+          </button>
+        </>
+      }
+    >
+      <p className="panel-hint" style={{ margin: 0 }}>
+        {t('ai.heroHint')}
+      </p>
+      <div className="field">
+        <label className="field-label">{t('ai.heroLength')}</label>
+        <div className="seg">
+          {[1, 2, 3, 5].map((n) => (
+            <button key={n} className={seconds === n ? 'active' : ''} disabled={running} onClick={() => setSeconds(n)}>
+              {t('prefs.seconds', { n })}
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="panel-hint" style={{ margin: 0 }}>
+        {t('ai.privacy', { size: MATTE_MODEL.size })}
+      </p>
+      {running && <ProgressView p={progress} />}
+      {error && <div className="error-box">{error}</div>}
+    </Modal>
+  );
+}
+
 export function BackgroundDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
-  const clip = useEditor((s) => {
-    const f = s.selection.length === 1 ? findClip(s.project, s.selection[0]) : null;
-    return f && (f.clip.type === 'video' || f.clip.type === 'image') ? f.clip : null;
-  });
+  const clip = useEditor((s) => selectedOne(s.project, s.selection, s.linking, (c) => c.type === 'video' || c.type === 'image'));
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<AiProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cancel = useRef<CancelFlag>({ cancelled: false });
+  // «Cancel» stops a video between its frames: not once every frame is done (the copy is then being written
+  // and put in place), and never a picture (one matte, nothing to stop between).
+  const stoppable = running && clip?.type === 'video' && !(progress?.stage === 'frames' && progress.progress >= 1);
 
   const start = async () => {
     if (!clip) return;
@@ -154,7 +235,7 @@ export function BackgroundDialog({ onClose }: { onClose: () => void }) {
       onClose={running ? undefined : onClose}
       footer={
         running ? (
-          <button className="btn danger" onClick={() => (cancel.current.cancelled = true)}>
+          <button className={stoppable ? 'btn danger' : 'btn'} disabled={!stoppable} onClick={() => (cancel.current.cancelled = true)}>
             {t('common.cancel')}
           </button>
         ) : (
@@ -176,7 +257,7 @@ export function BackgroundDialog({ onClose }: { onClose: () => void }) {
       <p className="panel-hint" style={{ margin: 0 }}>
         {t('ai.privacy', { size: MATTE_MODEL.size })}
       </p>
-      {running && <ProgressView p={progress} />}
+      {running && <ProgressView p={progress} stoppable={stoppable} />}
       {error && <div className="error-box">{error}</div>}
     </Modal>
   );

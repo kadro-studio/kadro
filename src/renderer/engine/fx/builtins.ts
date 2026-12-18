@@ -21,6 +21,8 @@ function transition(id: string, name: string, nameRu: string, params: FxParam[],
 }
 
 const AMOUNT = p('amount', 'Amount', 'Сила', 0, 1, 0.6, 0.01);
+/** Seconds a hit on the beat takes to fade. */
+const FADE = p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.25, 0.01);
 
 export const BUILTIN_EFFECTS: FxDef[] = [
   effect('fx.pixelate', 'Pixelate', 'Пикселизация', [p('size', 'Cell size', 'Размер ячейки', 2, 120, 18, 1)], `
@@ -311,7 +313,181 @@ vec4 effect(vec2 uv) {
   vec2 off = vec2(sin(u_time * speed), cos(u_time * speed * 0.7)) * amount * 30.0 / u_size;
   return mix(src(uv), src(uv + off), 0.45);
 }`),
+
+  effect('fx.outline', 'Outline', 'Обводка', [
+    p('width', 'Width', 'Толщина', 0, 4, 0.8, 0.05),
+    p('hue', 'Colour', 'Цвет', 0, 360, 0, 1),
+    p('white', 'Whiteness', 'Белизна', 0, 1, 1, 0.01),
+    p('soft', 'Softness', 'Мягкость', 0, 1, 0.15, 0.01),
+  ], `
+vec3 hueColor(float h) {
+  return clamp(abs(mod(h / 60.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+}
+vec4 effect(vec2 uv) {
+  // A line around whatever is not transparent: a cut-out person, a sticker, a title.
+  vec4 c = src(uv);
+  vec2 r = vec2(1.0, u_size.x / u_size.y) * width * 0.01;
+  float hit = 0.0;
+  float sum = 0.0;
+  for (int i = 0; i < 20; i++) {
+    float ang = float(i) * 0.314159;
+    vec2 d = vec2(cos(ang), sin(ang)) * r;
+    float far = src(uv + d).a;
+    float near = src(uv + d * 0.5).a;
+    hit = max(hit, max(far, near));
+    sum += far + near;
+  }
+  float a = clamp(mix(hit, sum / 40.0 * 2.2, soft), 0.0, 1.0);
+  vec3 line = mix(hueColor(hue), vec3(1.0), white);
+  float alpha = c.a + a * (1.0 - c.a);
+  if (alpha < 0.0005) return vec4(0.0);
+  return vec4((c.rgb * c.a + line * a * (1.0 - c.a)) / alpha, alpha);
+}`),
+
+  // Effects on the beat. They hit on the beats of the music on the timeline (or
+  // on markers) through beatHit(), so they stay in time wherever the clip is
+  // moved. Sizes are fractions of the picture, never pixels: the preview and an
+  // export of another size must look the same.
+  effect('fx.beatFlash', 'Beat flash', 'Вспышка в бит', [
+    p('amount', 'Strength', 'Сила', 0, 1, 0.7, 0.01),
+    FADE,
+    p('tone', 'Tone: dark to light', 'Тон: тёмный — светлый', -1, 1, 1, 0.01),
+  ], `
+vec4 effect(vec2 uv) {
+  vec4 c = src(uv);
+  c.rgb = mix(c.rgb, vec3(step(0.0, tone)), beatHit(fade) * amount * abs(tone));
+  return c;
+}`),
+
+  effect('fx.beatZoom', 'Beat punch', 'Удар зумом в бит', [p('amount', 'Strength', 'Сила', 0, 0.6, 0.14, 0.01), p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.3, 0.01)], `
+vec4 effect(vec2 uv) {
+  return src(0.5 + (uv - 0.5) / (1.0 + amount * beatHit(fade)));
+}`),
+
+  effect('fx.beatShake', 'Beat shake', 'Тряска в бит', [
+    p('amount', 'Swing', 'Размах', 0, 10, 2.5, 0.1),
+    p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.4, 0.01),
+    p('twist', 'Rotation', 'Поворот', 0, 12, 2, 0.1),
+  ], `
+vec4 effect(vec2 uv) {
+  float h = beatHit(fade);
+  // Every hit throws the picture another way, then it rings out.
+  float a = rand(vec2(u_beat.z, 3.0)) * 2.0 * PI;
+  float ring = cos(u_beat.x * 38.0) * h;
+  float aspect = u_size.x / u_size.y;
+  vec2 off = vec2(cos(a), sin(a) * aspect) * amount * 0.01 * ring;
+  float r = radians(twist) * sin(u_beat.x * 31.0 + u_beat.z) * h;
+  // A little closer while it shakes, so the edges stay out of the frame.
+  float zoom = 1.0 + (amount * 0.02 * aspect + radians(twist) * 0.6) * h;
+  vec2 q = (uv - 0.5) * vec2(aspect, 1.0);
+  q = vec2(q.x * cos(r) - q.y * sin(r), q.x * sin(r) + q.y * cos(r)) / zoom;
+  return src(q / vec2(aspect, 1.0) + 0.5 + off);
+}`),
+
+  effect('fx.beatRgb', 'Beat RGB split', 'RGB-сдвиг в бит', [
+    p('amount', 'Distance', 'Смещение', 0, 6, 1.5, 0.05),
+    p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.3, 0.01),
+    p('angle', 'Angle', 'Угол', 0, 360, 0, 1),
+  ], `
+vec4 effect(vec2 uv) {
+  float a = radians(angle);
+  vec2 off = vec2(cos(a), sin(a) * u_size.x / u_size.y) * amount * 0.01 * beatHit(fade);
+  vec4 c = src(uv);
+  return vec4(src(uv + off).r, c.g, src(uv - off).b, c.a);
+}`),
+
+  effect('fx.beatGlitch', 'Beat glitch', 'Глитч в бит', [p('amount', 'Strength', 'Сила', 0, 1, 0.7, 0.01), p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.25, 0.01)], `
+vec4 effect(vec2 uv) {
+  float h = beatHit(fade) * amount;
+  if (h < 0.004) return src(uv);
+  float t = floor(u_beat.x * 24.0) + u_beat.z * 7.0;
+  float band = floor(uv.y * 22.0);
+  float shift = rand(vec2(band, t)) > 1.0 - h * 0.7 ? (rand(vec2(t, band + 7.0)) - 0.5) * 0.22 * h : 0.0;
+  vec2 q = vec2(fract(uv.x + shift), uv.y);
+  float split = h * 0.02 * (rand(vec2(t, 3.0)) - 0.5);
+  vec4 c = src(q);
+  c.r = src(q + vec2(split, 0.0)).r;
+  c.b = src(q - vec2(split, 0.0)).b;
+  float block = step(1.0 - h * 0.15, rand(floor(uv * vec2(18.0, 10.0)) + t));
+  c.rgb = mix(c.rgb, c.gbr, block);
+  return c;
+}`),
+
+  effect('fx.beatBlur', 'Beat blur', 'Размытие в бит', [p('amount', 'Strength', 'Сила', 0, 1, 0.6, 0.01), p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.3, 0.01)], `
+vec4 effect(vec2 uv) {
+  float k = amount * 0.3 * beatHit(fade);
+  if (k < 0.001) return src(uv);
+  vec4 acc = vec4(0.0);
+  for (int i = 0; i < 20; i++) acc += src(0.5 + (uv - 0.5) * (1.0 - k * float(i) / 19.0));
+  return acc / 20.0;
+}`),
+
+  effect('fx.beatGlow', 'Beat glow', 'Свечение в бит', [
+    p('amount', 'Strength', 'Сила', 0, 2, 1, 0.01),
+    p('fade', 'Fade', 'Затухание', 0.05, 1.5, 0.35, 0.01),
+    p('threshold', 'Threshold', 'Порог', 0, 1, 0.5, 0.01),
+  ], `
+vec4 effect(vec2 uv) {
+  vec4 c = src(uv);
+  float h = beatHit(fade) * amount;
+  if (h < 0.004) return c;
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 24; i++) {
+    float fi = float(i);
+    float r = sqrt((fi + 0.5) / 24.0) * 0.03;
+    float a = fi * 2.39996;
+    vec3 s = src(uv + vec2(cos(a), sin(a) * u_size.x / u_size.y) * r).rgb;
+    acc += max(s - threshold, 0.0) / max(0.001, 1.0 - threshold);
+  }
+  c.rgb += (acc / 24.0 + c.rgb * 0.25) * h;
+  return c;
+}`),
+
+  effect('fx.beatImpact', 'Impact frame', 'Ударный кадр', [
+    p('hold', 'Length', 'Длительность', 0.02, 0.4, 0.08, 0.01),
+    p('mode', 'Mode', 'Режим', 0, 2, 0, 1),
+    p('amount', 'Strength', 'Сила', 0, 1, 1, 0.01),
+  ], `
+vec4 effect(vec2 uv) {
+  vec4 c = src(uv);
+  // Held for a few frames, then gone: an impact frame does not fade.
+  if (u_beat.w < 0.5 || u_beat.x >= hold) return c;
+  float l = luma(c.rgb);
+  int m = int(mode + 0.5);
+  vec3 hit = m == 0 ? 1.0 - c.rgb : m == 1 ? vec3(step(0.5, l)) : vec3(1.0 - step(0.42, l));
+  return vec4(mix(c.rgb, hit, amount), c.a);
+}`),
 ];
+
+// Effects whose sampling of the picture shifts continuously: with motion blur on
+// their clip they are taken across the shutter and blurred (FxDef.moves). Noise,
+// stepped jumps, colour and flashes (grain, old film, VHS, glitch, beat glitch,
+// flicker, rainbow, beat flash, glow and impact frame) stay at the frame's own moment.
+const MOVES = ['fx.wave', 'fx.shake', 'fx.doubleVision', 'fx.prism', 'fx.beatZoom', 'fx.beatShake', 'fx.beatRgb', 'fx.beatBlur'];
+// Of those, the ones that stand still while one parameter is 0 (FxDef.movesWhen): a prism
+// without pulse, a wave or double vision at speed 0.
+const STILL_AT_ZERO: Record<string, string> = { 'fx.wave': 'speed', 'fx.doubleVision': 'speed', 'fx.prism': 'pulse' };
+for (const d of BUILTIN_EFFECTS) {
+  if (!MOVES.includes(d.id)) continue;
+  d.moves = true;
+  const at = Object.hasOwn(STILL_AT_ZERO, d.id) ? d.params.findIndex((q) => q.id === STILL_AT_ZERO[d.id]) : -1;
+  if (at >= 0) d.movesWhen = (values) => values[at] !== 0;
+}
+
+// How far built-in effects draw past the picture, from their parameter values (declaration order).
+// fx.outline: width % of the picture's width in every direction (its shader's r).
+const REACH: Record<string, (v: number[]) => number> = { 'fx.outline': (v) => v[0] * 0.01 };
+
+/**
+ * The distance an effect draws outside the picture, as a fraction of the picture's width in every
+ * direction: the compositor gives it (and the effects after it) a transparent margin to draw into.
+ * Only built-ins can reach out (mods cannot take over their ids); 0 for every other effect.
+ */
+export function effectReach(def: FxDef, values: number[]): number {
+  if (def.source !== 'builtin' || !Object.hasOwn(REACH, def.id)) return 0;
+  const r = REACH[def.id](values);
+  return Number.isFinite(r) && r > 0 ? r : 0;
+}
 
 export const BUILTIN_TRANSITIONS: FxDef[] = [
   transition('tr.flash', 'Flash', 'Вспышка', [p('intensity', 'Intensity', 'Яркость', 0, 1, 0.9, 0.01)], `
@@ -537,6 +713,11 @@ const UK: Record<string, string> = {
   Двоение: 'Двоїння', Куб: 'Куб', Переворот: 'Переворот', Плёнка: 'Плівка', 'RGB-рывок': 'RGB-ривок', Засветка: 'Засвітка',
   Сжатие: 'Стиснення', Отскок: 'Відскок', Длина: 'Довжина', Положение: 'Положення', 'Ширина фокуса': 'Ширина фокуса',
   Размытие: 'Розмиття', Пульсация: 'Пульсація', Глубина: 'Глибина', Расслоение: 'Розшарування',
+  'Вспышка в бит': 'Спалах у біт', 'Удар зумом в бит': 'Удар зумом у біт', 'Тряска в бит': 'Трясіння в біт',
+  'RGB-сдвиг в бит': 'RGB-зсув у біт', 'Глитч в бит': 'Гліч у біт', 'Размытие в бит': 'Розмиття в біт',
+  'Свечение в бит': 'Світіння в біт', 'Ударный кадр': 'Ударний кадр', Затухание: 'Згасання', Размах: 'Розмах',
+  'Тон: тёмный — светлый': 'Тон: темний — світлий', Длительность: 'Тривалість',
+  Обводка: 'Обведення', Толщина: 'Товщина', Белизна: 'Білизна',
 };
 for (const def of [...BUILTIN_EFFECTS, ...BUILTIN_TRANSITIONS]) {
   if (def.nameRu) def.nameUk = UK[def.nameRu];
