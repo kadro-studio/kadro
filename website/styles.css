@@ -430,7 +430,7 @@ h1 {
   }
 }
 @media (max-width: 440px) {
-  .home .nav-inner:has(.acct-in) .brand span {
+  .home .nav-inner:has(.acct-in, .acct-btn) .brand span {
     display: none;
   }
 }
@@ -1737,6 +1737,9 @@ button.btn:disabled {
   gap: 8px;
   flex: 1 1 300px;
   max-width: 480px;
+}
+.fm-search .btn {
+  height: auto;
 }
 .fm-search .ws-search {
   flex: 1;
