@@ -55,7 +55,7 @@ Effects, transitions, filters, LUTs, title styles, themes and project templates 
 MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 and WAV, with NVENC, Quick Sync and AMF hardware encoding and ready presets for YouTube, TikTok, Reels and Shorts. Preview and export are drawn by the same engine, so you get exactly what you see.
 
 [h2]Open source[/h2]
-Kadro is MIT-licensed and its source code is public. It lives on voluntary support.
+Kadro's source code is public (MIT licence with the Commons Clause: free to use and share, not for resale). The project lives on voluntary support.
 ```
 
 ## Українська
@@ -107,7 +107,7 @@ Kadro — безкоштовний відеоредактор з відкрит�
 MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 і WAV, апаратне кодування NVENC, Quick Sync і AMF та готові пресети для YouTube, TikTok, Reels і Shorts. Перегляд і експорт малює той самий рушій, тож результат точно такий, як ви бачите.
 
 [h2]Відкритий код[/h2]
-Kadro поширюється за ліцензією MIT, його вихідний код відкритий. Проєкт живе на добровільну підтримку.
+Вихідний код Kadro відкритий (ліцензія MIT з умовою Commons Clause: можна вільно користуватися й ділитися, але не перепродавати). Проєкт живе на добровільну підтримку.
 ```
 
 ## Русский
@@ -159,7 +159,7 @@ Kadro — бесплатный видеоредактор с открытым к
 MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 и WAV, аппаратное кодирование NVENC, Quick Sync и AMF и готовые пресеты для YouTube, TikTok, Reels и Shorts. Просмотр и экспорт рисует один и тот же движок, поэтому результат ровно такой, как вы видите.
 
 [h2]Открытый код[/h2]
-Kadro распространяется по лицензии MIT, его исходный код открыт. Проект живёт на добровольную поддержку.
+Исходный код Kadro открыт (лицензия MIT с условием Commons Clause: можно свободно пользоваться и делиться, но не перепродавать). Проект живёт на добровольную поддержку.
 ```
 
 ---

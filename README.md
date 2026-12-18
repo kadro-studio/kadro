@@ -177,4 +177,4 @@ Kadro is free for everyone. If you want to help: [Ko-fi](https://ko-fi.com/amorm
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE). FFmpeg is distributed under its own licence (LGPL/GPL) and is used as a separate program.
+The code is under the MIT licence with the Commons Clause — see [LICENSE](LICENSE). You may use, change and share Kadro for free and earn money with the videos you make, but you may not sell Kadro itself or its copies or forks. Versions up to 0.4.1 were released under the plain MIT licence. The Kadro name, logo, artwork and the website (including its code) are not covered by the code licence — see [BRAND.md](BRAND.md). FFmpeg is distributed under its own licence (LGPL/GPL) and is used as a separate program.

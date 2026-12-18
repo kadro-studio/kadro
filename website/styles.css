@@ -594,6 +594,13 @@ details p {
   margin: 0;
   flex-basis: 100%;
 }
+.footer p a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.footer p a:hover {
+  color: var(--text);
+}
 
 @media (max-width: 860px) {
   .nav-links {

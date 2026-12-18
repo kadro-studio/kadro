@@ -18,7 +18,7 @@
     'nav.support': 'Support',
     'nav.faq': 'FAQ',
     'nav.download': 'Download',
-    'hero.badge': 'Open source · MIT · version <span data-version></span>',
+    'hero.badge': 'Free · source on GitHub · version <span data-version></span>',
     'hero.title': 'Video editing without watermarks, subscriptions or licences',
     'hero.lead':
       'Kadro is a free video editor for Windows. Everything others charge for — a multi-track timeline, colour grading, chroma key, AI subtitles and background removal — available to everyone, for good.',
@@ -55,7 +55,7 @@
     'free.p1':
       'Kadro sells no licences and hides nothing behind a paid edition. No watermark on export, no trial period, no account. Everyone gets the same program.',
     'free.p2':
-      'The source code is MIT-licensed: inspect it, change it, build it yourself. The app collects no data and works offline — the network is only needed once to download AI models, and for the online library.',
+      'The source code is open: inspect it, change it, build it yourself. Selling Kadro or copies of it without our permission is not allowed (MIT licence with the Commons Clause). The app collects no data and works offline — the network is only needed once to download AI models, and for the online library.',
     'cmp.paid': 'Paid editors',
     'cmp.price': 'Price',
     'cmp.free': '$0',
@@ -95,7 +95,7 @@
     'footer.forum': 'Forum',
     'footer.contact': 'Feedback',
     'footer.privacy': 'Privacy',
-    'footer.note': 'MIT. FFmpeg is used as a separate program under its own licence.',
+    'footer.note': 'Kadro’s source code: MIT with the Commons Clause (no resale). The Kadro name and logo are not covered by this licence; the site’s design, texts, images and code are © 2026 Kadro contributors, all rights reserved, except third-party material (<a href="https://github.com/kadro-studio/kadro/blob/main/BRAND.md">details</a>). FFmpeg is used as a separate program under its own licence.',
   };
   const UK = {
     "nav.features": "Можливості",
@@ -112,7 +112,7 @@
     "nav.support": "Підтримати",
     "nav.faq": "Питання",
     "nav.download": "Завантажити",
-    "hero.badge": "Відкритий код · MIT · версія <span data-version></span>",
+    "hero.badge": "Безкоштовно · код на GitHub · версія <span data-version></span>",
     "hero.title": "Монтаж без водяних знаків, підписок і ліцензій",
     "hero.lead": "Kadro — безкоштовний відеоредактор для Windows. Усе, за що інші просять гроші: багатодоріжковий таймлайн, кольорокорекція, хромакей, ШІ-субтитри та видалення фону — доступно кожному й назавжди.",
     "cta.installer": "Завантажити для Windows",
@@ -146,7 +146,7 @@
     "shot2.caption": "4K-відео монтується плавно: полегшені копії створюються самі, а відеоскопи показують колір кадру.",
     "free.title": "Безкоштовно — означає безкоштовно",
     "free.p1": "Kadro не продає ліцензій і не ховає функції за платною версією. Немає водяного знака на експорті, немає пробного періоду й облікового запису. Усі отримують ту саму програму.",
-    "free.p2": "Вихідний код відкритий під ліцензією MIT: його можна перевірити, змінити й зібрати самостійно. Програма не збирає даних і працює без інтернету — мережа потрібна лише один раз, щоб завантажити ШІ-моделі, і для онлайн-бібліотеки.",
+    "free.p2": "Вихідний код відкритий: його можна перевірити, змінити й зібрати самостійно. Продавати Kadro та його копії без нашого дозволу не можна (ліцензія MIT з умовою Commons Clause). Програма не збирає даних і працює без інтернету — мережа потрібна лише один раз, щоб завантажити ШІ-моделі, і для онлайн-бібліотеки.",
     "cmp.paid": "Платні редактори",
     "cmp.price": "Ціна",
     "cmp.free": "0 ₴",
@@ -185,7 +185,7 @@
     "footer.forum": "Форум",
     "footer.contact": "Зворотний зв’язок",
     "footer.privacy": "Приватність",
-    "footer.note": "MIT. FFmpeg використовується як окрема програма під власною ліцензією.",
+    "footer.note": "Вихідний код Kadro — MIT з умовою Commons Clause (без права продажу). Назва й логотип Kadro не підпадають під цю ліцензію, а дизайн, тексти, зображення й код сайту — © 2026 Kadro contributors, усі права захищено, крім сторонніх матеріалів (<a href='https://github.com/kadro-studio/kadro/blob/main/BRAND.md'>докладніше</a>). FFmpeg використовується як окрема програма під власною ліцензією.",
   };
   const SOON = { ru: 'скоро', uk: 'незабаром', en: EN['support.soon'] };
   const DOWNLOADS = { uk: 'Завантажень: {n}', ru: 'Скачиваний: {n}', en: 'Downloads: {n}' };
