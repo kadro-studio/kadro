@@ -18,7 +18,7 @@
     <link rel="icon" href="assets/favicon.png" />
     <link rel="stylesheet" href="styles.css?v=dev" />
   </head>
-  <body>
+  <body class="home">
     <header class="nav">
       <div class="wrap nav-inner">
         <a class="brand" href="#top">
@@ -39,31 +39,35 @@
             <option value="ru">RU</option>
             <option value="en">EN</option>
           </select>
-          <a class="btn btn-primary btn-sm" href="#download" data-i18n="nav.download">Скачать</a>
+          <a class="btn btn-ghost btn-sm" href="#download">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16" /></svg>
+            <span data-i18n="nav.download">Скачать</span>
+          </a>
         </div>
       </div>
     </header>
 
     <main id="top">
-      <section class="hero">
-        <div class="glow"></div>
+      <section class="hero hero-split">
         <div class="wrap hero-inner">
-          <div class="badge" data-i18n="hero.badge">Бесплатно · код на GitHub · версия <span data-version>0.1.0</span></div>
-          <h1 data-i18n="hero.title">Монтаж без водяных знаков, подписок и лицензий</h1>
-          <p class="lead" data-i18n="hero.lead">
-            Kadro — бесплатный видеоредактор для Windows. Всё, за что другие просят деньги: многодорожечный таймлайн, цветокоррекция, хромакей,
-            ИИ-субтитры и удаление фона — доступно каждому и навсегда.
-          </p>
-          <div class="cta" id="download">
-            <a class="btn btn-primary btn-lg" data-link="installer" href="#">
-              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16" /></svg>
-              <span data-i18n="cta.installer">Скачать для Windows</span>
-            </a>
-            <a class="btn btn-ghost btn-lg" data-link="portable" href="#" data-i18n="cta.portable">Portable-версия</a>
+          <div class="hero-copy">
+            <div class="badge" data-i18n="hero.badge">Бесплатно · код на GitHub · версия <span data-version>0.1.0</span></div>
+            <h1 data-i18n="hero.title">Монтаж без водяных знаков, подписок и лицензий</h1>
+            <p class="lead" data-i18n="hero.lead">
+              Kadro — бесплатный видеоредактор для Windows. Всё, за что другие просят деньги: многодорожечный таймлайн, цветокоррекция, хромакей,
+              ИИ-субтитры и удаление фона — доступно каждому и навсегда.
+            </p>
+            <div class="cta" id="download">
+              <a class="btn btn-primary btn-lg" data-link="installer" href="#">
+                <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16" /></svg>
+                <span data-i18n="cta.installer">Скачать для Windows</span>
+              </a>
+              <a class="btn btn-ghost btn-lg" data-link="portable" href="#" data-i18n="cta.portable">Portable-версия</a>
+            </div>
+            <p class="meta" data-i18n="cta.meta">Windows 10 / 11 · 64-бит · около 160 МБ · без регистрации</p>
+            <p class="meta warn-link"><a href="#faq-warning" data-i18n="cta.warn">Браузер или Windows не дают запустить? Что делать</a></p>
+            <p class="downloads" id="downloads" hidden></p>
           </div>
-          <p class="meta" data-i18n="cta.meta">Windows 10 / 11 · 64-бит · около 160 МБ · без регистрации</p>
-          <p class="meta warn-link"><a href="#faq-warning" data-i18n="cta.warn">Браузер или Windows не дают запустить? Что делать</a></p>
-          <p class="downloads" id="downloads" hidden></p>
           <figure class="shot">
             <img data-shot="screenshot" src="assets/screenshot-ru.webp" alt="Kadro" width="1920" height="1080" />
           </figure>
@@ -72,16 +76,32 @@
 
       <section class="strip">
         <div class="wrap strip-inner">
-          <span data-i18n="strip.1">Без водяных знаков</span>
-          <span data-i18n="strip.2">Без регистрации</span>
-          <span data-i18n="strip.3">Без подписки</span>
-          <span data-i18n="strip.4">Работает офлайн</span>
-          <span data-i18n="strip.5">Код на GitHub</span>
+          <div>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M3 3l18 18M9 5l3-3 6 8a7 7 0 0 1 1 5M6 9a7 7 0 0 0 10 11" /></svg>
+            <span data-i18n="strip.1">Без водяных знаков</span>
+          </div>
+          <div>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2" /></svg>
+            <span data-i18n="strip.2">Без регистрации</span>
+          </div>
+          <div>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M2 5h20v14H2zM2 10h20M6 15h3" /></svg>
+            <span data-i18n="strip.3">Без подписки</span>
+          </div>
+          <div>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M2 2l20 20M8 6a17 17 0 0 1 14 3M2 9l2-1M5 13q3-3 7-3m5 1 2 2M8 17q4-4 8 0M12 20h.01" /></svg>
+            <span data-i18n="strip.4">Работает офлайн</span>
+          </div>
+          <div>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16" /></svg>
+            <span data-i18n="strip.5">Код на GitHub</span>
+          </div>
         </div>
       </section>
 
       <section class="section" id="features">
         <div class="wrap">
+          <p class="eyebrow" data-i18n="nav.features">Возможности</p>
           <h2 data-i18n="features.title">Инструменты профессионального уровня</h2>
           <p class="section-lead" data-i18n="features.lead">То, что обычно спрятано в дорогих тарифах, в Kadro есть сразу.</p>
           <div class="grid">
