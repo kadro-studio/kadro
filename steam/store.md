@@ -11,14 +11,14 @@
 ### Short description
 
 ```
-A free, open-source video editor with no watermarks, subscriptions or sign-up. Montage to the beat, speed ramps, shader effects and transitions, CapCut-style templates, auto subtitles and background removal that run on your own PC, and a community workshop.
+A free video editor with no watermarks, subscriptions or sign-up. Montage to the beat, speed ramps, shader effects and transitions, CapCut-style templates, auto subtitles and background removal that run on your own PC, and a community workshop.
 ```
 
 ### About this software
 
 ```
 [h2]A full video editor, free for good[/h2]
-Kadro is a free, open-source video editor for game clips, YouTube videos, TikTok, Reels and Shorts. No watermarks, no subscriptions, no accounts, no trial. The interface is in English, Ukrainian and Russian.
+Kadro is a free video editor for game clips, YouTube videos, TikTok, Reels and Shorts. No watermarks, no subscriptions, no accounts, no trial. The interface is in English, Ukrainian and Russian.
 
 [h2]Montage to the beat[/h2]
 [list]
@@ -54,7 +54,7 @@ Effects, transitions, filters, LUTs, title styles, themes and project templates 
 [h2]Export[/h2]
 MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 and WAV, with NVENC, Quick Sync and AMF hardware encoding and ready presets for YouTube, TikTok, Reels and Shorts. Preview and export are drawn by the same engine, so you get exactly what you see.
 
-[h2]Open source[/h2]
+[h2]Public source code[/h2]
 Kadro's source code is public (MIT licence with the Commons Clause: free to use and share, not for resale). The project lives on voluntary support.
 ```
 
@@ -63,14 +63,14 @@ Kadro's source code is public (MIT licence with the Commons Clause: free to use 
 ### Короткий опис
 
 ```
-Безкоштовний відеоредактор із відкритим кодом: без водяних знаків, підписок і реєстрації. Монтаж під біт, зміна швидкості, шейдерні ефекти й переходи, шаблони як у CapCut, автосубтитри й видалення фону просто на вашому ПК і майстерня спільноти.
+Безкоштовний відеоредактор без водяних знаків, підписок і реєстрації. Монтаж під біт, зміна швидкості, шейдерні ефекти й переходи, шаблони як у CapCut, автосубтитри й видалення фону просто на вашому ПК і майстерня спільноти.
 ```
 
 ### Про це ПЗ
 
 ```
 [h2]Повноцінний відеоредактор — безкоштовно назавжди[/h2]
-Kadro — безкоштовний відеоредактор з відкритим кодом для ігрових моментів, відео на YouTube, TikTok, Reels і Shorts. Без водяних знаків, підписок, акаунтів і пробних періодів. Інтерфейс українською, англійською та російською.
+Kadro — безкоштовний відеоредактор для ігрових моментів, відео на YouTube, TikTok, Reels і Shorts. Без водяних знаків, підписок, акаунтів і пробних періодів. Інтерфейс українською, англійською та російською.
 
 [h2]Монтаж під біт[/h2]
 [list]
@@ -106,8 +106,8 @@ Kadro — безкоштовний відеоредактор з відкрит�
 [h2]Експорт[/h2]
 MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 і WAV, апаратне кодування NVENC, Quick Sync і AMF та готові пресети для YouTube, TikTok, Reels і Shorts. Перегляд і експорт малює той самий рушій, тож результат точно такий, як ви бачите.
 
-[h2]Відкритий код[/h2]
-Вихідний код Kadro відкритий (ліцензія MIT з умовою Commons Clause: можна вільно користуватися й ділитися, але не перепродавати). Проєкт живе на добровільну підтримку.
+[h2]Код у відкритому доступі[/h2]
+Вихідний код Kadro у відкритому доступі (ліцензія MIT з умовою Commons Clause: можна вільно користуватися й ділитися, але не перепродавати). Проєкт живе на добровільну підтримку.
 ```
 
 ## Русский
@@ -115,14 +115,14 @@ MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 і WAV, апаратне кодув�
 ### Краткое описание
 
 ```
-Бесплатный видеоредактор с открытым кодом: без водяных знаков, подписок и регистрации. Монтаж под бит, изменение скорости, шейдерные эффекты и переходы, шаблоны как в CapCut, автосубтитры и удаление фона прямо на вашем ПК и мастерская сообщества.
+Бесплатный видеоредактор без водяных знаков, подписок и регистрации. Монтаж под бит, изменение скорости, шейдерные эффекты и переходы, шаблоны как в CapCut, автосубтитры и удаление фона прямо на вашем ПК и мастерская сообщества.
 ```
 
 ### Об этом ПО
 
 ```
 [h2]Полноценный видеоредактор — бесплатно навсегда[/h2]
-Kadro — бесплатный видеоредактор с открытым кодом для игровых моментов, видео на YouTube, TikTok, Reels и Shorts. Без водяных знаков, подписок, аккаунтов и пробных периодов. Интерфейс на русском, украинском и английском.
+Kadro — бесплатный видеоредактор для игровых моментов, видео на YouTube, TikTok, Reels и Shorts. Без водяных знаков, подписок, аккаунтов и пробных периодов. Интерфейс на русском, украинском и английском.
 
 [h2]Монтаж под бит[/h2]
 [list]
@@ -158,8 +158,8 @@ Kadro — бесплатный видеоредактор с открытым к
 [h2]Экспорт[/h2]
 MP4 (H.264 / H.265), WebM, ProRes, GIF, MP3 и WAV, аппаратное кодирование NVENC, Quick Sync и AMF и готовые пресеты для YouTube, TikTok, Reels и Shorts. Просмотр и экспорт рисует один и тот же движок, поэтому результат ровно такой, как вы видите.
 
-[h2]Открытый код[/h2]
-Исходный код Kadro открыт (лицензия MIT с условием Commons Clause: можно свободно пользоваться и делиться, но не перепродавать). Проект живёт на добровольную поддержку.
+[h2]Код в открытом доступе[/h2]
+Исходный код Kadro в открытом доступе (лицензия MIT с условием Commons Clause: можно свободно пользоваться и делиться, но не перепродавать). Проект живёт на добровольную поддержку.
 ```
 
 ---

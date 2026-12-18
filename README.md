@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-**Kadro** (Esperanto for "frame") is a free, open-source video editor. Feature-wise it aims at Movavi Video, Filmora, CapCut and Adobe Premiere Pro, but it is written from scratch without borrowing their code.
+**Kadro** (Esperanto for "frame") is a free video editor with publicly available source code. Feature-wise it aims at Movavi Video, Filmora, CapCut and Adobe Premiere Pro, but it is written from scratch without borrowing their code.
 
 No licences, no watermarks, no subscriptions and no accounts. The project lives on voluntary support.
 
