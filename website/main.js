@@ -25,6 +25,7 @@
     'cta.installer': 'Download for Windows',
     'cta.portable': 'Portable version',
     'cta.meta': 'Windows 10 / 11 · 64-bit · about 160 MB · no sign-up',
+    'cta.warn': 'Browser or Windows won’t let you run it? Here’s what to do',
     'strip.1': 'No watermarks',
     'strip.2': 'No sign-up',
     'strip.3': 'No subscription',
@@ -55,7 +56,7 @@
     'free.p1':
       'Kadro sells no licences and hides nothing behind a paid edition. No watermark on export, no trial period, no account. Everyone gets the same program.',
     'free.p2':
-      'The source code is open: inspect it, change it, build it yourself. Selling Kadro or copies of it without our permission is not allowed (MIT licence with the Commons Clause). The app collects no data and works offline — the network is only needed once to download AI models, and for the online library.',
+      'The source code is publicly available: inspect it, change it, build it yourself. Selling Kadro or copies of it without our permission is not allowed (MIT licence with the Commons Clause). The app collects no data and works offline — the network is only needed once to download AI models, and for the online library.',
     'cmp.paid': 'Paid editors',
     'cmp.price': 'Price',
     'cmp.free': '$0',
@@ -78,9 +79,11 @@
     'support.soon': 'coming soon',
     'faq.title': 'Questions',
     q1: 'Is it really free? What’s the catch?',
-    a1: 'There is no catch. Kadro is an open-source project supported voluntarily by its users.',
-    q2: 'Windows says “Windows protected your PC”. What do I do?',
-    a2: 'That is how SmartScreen treats new programs without a paid code-signing certificate. Click “More info” → “Run anyway”. The source is open and you can build the installer yourself.',
+    a1: 'There is no catch. Kadro is free, its source code is publicly available, and the project lives on voluntary support from its users.',
+    q2: 'The browser says the file is rarely downloaded, or Windows says “Windows protected your PC”. What do I do?',
+    a2: 'Kadro is new and its installer has no digital signature yet, so Chrome, Edge and Windows don’t know the file. This is a caution, not a virus report. <b>Chrome:</b> open the downloads list (Ctrl+J), find Kadro-Setup and choose “Keep” (it may say “Download suspicious file”). <b>Edge:</b> in Downloads, click “…” next to the file → “Keep” → “Show more” → “Keep anyway”. <b>Windows:</b> if you see “Windows protected your PC”, click “More info” → “Run anyway”. The exact wording may differ a little in your version. Download Kadro only from this site or our GitHub page.',
+    q2b: 'There is no “Run anyway” or “Keep” button at all. What now?',
+    a2b: 'Check Edge first: the “Keep” option hides behind the “…” button next to the file. If Windows 11 says “Smart App Control blocked…”, there is no button by design: this protection runs only signed programs and cannot allow a single app. You can check it in Windows Security → App & browser control → Smart App Control settings. Turning it off lowers protection for all programs, so do it only if you trust the source. On updated Windows 11 you can usually turn it back on there later. On a work or school PC, ask the administrator.',
     q3: 'Do I need the internet?',
     a3: 'No. Only the first time you use an AI feature does the app download its model once (40–250 MB), and the online library and the workshop of course need a connection. On start Kadro checks whether a new version is out; you can turn that off in the settings.',
     q4: 'Which systems are supported?',
@@ -118,6 +121,7 @@
     "cta.installer": "Завантажити для Windows",
     "cta.portable": "Portable-версія",
     "cta.meta": "Windows 10 / 11 · 64-біт · близько 160 МБ · без реєстрації",
+    "cta.warn": "Браузер або Windows не дають запустити? Що робити",
     "strip.1": "Без водяних знаків",
     "strip.2": "Без реєстрації",
     "strip.3": "Без підписки",
@@ -146,7 +150,7 @@
     "shot2.caption": "4K-відео монтується плавно: полегшені копії створюються самі, а відеоскопи показують колір кадру.",
     "free.title": "Безкоштовно — означає безкоштовно",
     "free.p1": "Kadro не продає ліцензій і не ховає функції за платною версією. Немає водяного знака на експорті, немає пробного періоду й облікового запису. Усі отримують ту саму програму.",
-    "free.p2": "Вихідний код відкритий: його можна перевірити, змінити й зібрати самостійно. Продавати Kadro та його копії без нашого дозволу не можна (ліцензія MIT з умовою Commons Clause). Програма не збирає даних і працює без інтернету — мережа потрібна лише один раз, щоб завантажити ШІ-моделі, і для онлайн-бібліотеки.",
+    "free.p2": "Вихідний код у відкритому доступі: його можна перевірити, змінити й зібрати самостійно. Продавати Kadro та його копії без нашого дозволу не можна (ліцензія MIT з умовою Commons Clause). Програма не збирає даних і працює без інтернету — мережа потрібна лише один раз, щоб завантажити ШІ-моделі, і для онлайн-бібліотеки.",
     "cmp.paid": "Платні редактори",
     "cmp.price": "Ціна",
     "cmp.free": "0 ₴",
@@ -168,9 +172,11 @@
     "support.other": "Ще можна допомогти безкоштовно: розповісти про Kadro, повідомити про помилку або зробити мод.",
     "faq.title": "Питання",
     "q1": "Це справді безкоштовно? У чому підступ?",
-    "a1": "Підступу немає. Kadro — проєкт із відкритим кодом, який живе на добровільній підтримці користувачів.",
-    "q2": "Windows пише «Систему Windows захищено». Що робити?",
-    "a2": "Так SmartScreen реагує на нові програми без платного цифрового підпису. Натисніть «Докладніше» → «Усе одно запустити». Вихідний код відкритий, і інсталятор можна зібрати самостійно.",
+    "a1": "Підступу немає. Kadro безкоштовний, його вихідний код у відкритому доступі, а проєкт живе на добровільну підтримку користувачів.",
+    "q2": "Браузер пише, що файл рідко завантажують, або Windows показує синє вікно SmartScreen. Що робити?",
+    "a2": "Kadro — нова програма, і її інсталятор поки без цифрового підпису, тому Chrome, Edge і Windows ще не знають цей файл. Це попередження, а не знайдений вірус. <b>Chrome:</b> відкрийте список завантажень (Ctrl+J), знайдіть Kadro-Setup і виберіть «Зберегти» (може називатися «Завантажити підозрілий файл»). <b>Edge:</b> у «Завантаженнях» натисніть «…» біля файлу → «Зберегти» → «Показати більше» → «Усе одно зберегти». <b>Windows:</b> у синьому вікні SmartScreen натисніть «Докладніше» → «Усе одно запустити». Назви пунктів у вашій версії можуть трохи відрізнятися. Завантажуйте Kadro лише з цього сайту або з нашої сторінки на GitHub.",
+    "q2b": "Кнопки «Усе одно запустити» чи «Зберегти» взагалі немає. Що робити?",
+    "a2b": "Спершу перевірте Edge: пункт «Зберегти» схований під кнопкою «…» біля файлу. Якщо Windows 11 пише, що програму заблокувало «Розумне керування програмами» (Smart App Control), кнопки немає навмисно: цей захист запускає лише підписані програми й не дозволяє винятку для однієї програми. Перевірити його можна тут: «Безпека Windows» → «Керування програмами й браузером» → параметри розумного керування програмами. Вимкнення знижує захист для всіх програм, тому робіть це, лише якщо довіряєте джерелу. В оновленій Windows 11 його зазвичай можна потім знову ввімкнути там само. На робочому чи шкільному комп’ютері зверніться до адміністратора.",
     "q3": "Чи потрібен інтернет?",
     "a3": "Ні. Лише під час першого використання ШІ-функцій програма один раз завантажує моделі (від 40 до 250 МБ), а онлайн-бібліотека й майстерня, звісно, працюють через мережу. Під час запуску Kadro перевіряє, чи не вийшла нова версія, — це можна вимкнути в налаштуваннях.",
     "q4": "Які системи підтримуються?",
@@ -383,4 +389,19 @@
   apply(initial);
   loadDownloads().then(() => renderDownloads(document.documentElement.lang));
   document.getElementById('lang').addEventListener('change', (e) => apply(e.target.value));
+})();
+
+// Open the answer about download warnings when its link under the download button is used.
+(() => {
+  const openWarn = () => {
+    const d = document.getElementById('faq-warning');
+    if (d) d.open = true;
+  };
+  document.addEventListener('click', (e) => {
+    if (e.target.closest && e.target.closest('a[href="#faq-warning"]')) openWarn();
+  });
+  if (location.hash === '#faq-warning') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', openWarn);
+    else openWarn();
+  }
 })();

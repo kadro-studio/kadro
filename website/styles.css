@@ -1959,3 +1959,7 @@ button.btn:disabled {
     padding: 18px;
   }
 }
+
+.warn-link { margin-top: 6px; }
+.warn-link a { text-decoration: underline; text-underline-offset: 2px; }
+.warn-link a:hover { color: var(--text); }
