@@ -1,5 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { UpdateStatus, VrApi } from '../shared/api';
+import type { LoadSpec, UpdateStatus, VrApi } from '../shared/api';
+
+/** A trailing load only when there is one: a call without it sends exactly the arguments it sent before. */
+const withLoad = (load?: LoadSpec): [load?: LoadSpec] => (load ? [load] : []);
 
 const api: VrApi = {
   openMediaDialog: () => ipcRenderer.invoke('dialog:openMedia'),
@@ -15,15 +18,16 @@ const api: VrApi = {
   exists: (p) => ipcRenderer.invoke('fs:exists', p),
 
   probe: (p) => ipcRenderer.invoke('media:probe', p),
+  indexed: (p, info) => ipcRenderer.invoke('media:indexed', p, info),
   thumbnail: (p, kind, duration) => ipcRenderer.invoke('media:thumbnail', p, kind, duration),
   filmstrip: (p, w, h, d) => ipcRenderer.invoke('media:filmstrip', p, w, h, d),
   waveform: (p) => ipcRenderer.invoke('media:waveform', p),
   extractFrame: (p, time) => ipcRenderer.invoke('media:frame', p, time),
   seesThrough: (p) => ipcRenderer.invoke('media:seesThrough', p),
-  reverseRange: (p, start, duration, withAudio) => ipcRenderer.invoke('media:reverse', p, start, duration, withAudio),
-  stabilize: (p, start, duration, opts, taskId) => ipcRenderer.invoke('media:stabilize', p, start, duration, opts, taskId),
-  denoise: (p, opts, taskId) => ipcRenderer.invoke('media:denoise', p, opts, taskId),
-  slowMotion: (p, start, duration, factor, mode, taskId) => ipcRenderer.invoke('media:slowMotion', p, start, duration, factor, mode, taskId),
+  reverseRange: (p, start, duration, withAudio, load) => ipcRenderer.invoke('media:reverse', p, start, duration, withAudio, ...withLoad(load)),
+  stabilize: (p, start, duration, opts, taskId, load) => ipcRenderer.invoke('media:stabilize', p, start, duration, opts, taskId, ...withLoad(load)),
+  denoise: (p, opts, taskId, load) => ipcRenderer.invoke('media:denoise', p, opts, taskId, ...withLoad(load)),
+  slowMotion: (p, start, duration, factor, mode, taskId, load) => ipcRenderer.invoke('media:slowMotion', p, start, duration, factor, mode, taskId, ...withLoad(load)),
   cancelTask: (taskId) => ipcRenderer.invoke('media:cancelTask', taskId),
   measureLoudness: (p, start, duration) => ipcRenderer.invoke('media:loudness', p, start, duration),
   detectScenes: (p, start, duration, threshold) => ipcRenderer.invoke('media:scenes', p, start, duration, threshold),
@@ -40,7 +44,7 @@ const api: VrApi = {
   modelCacheGet: (url) => ipcRenderer.invoke('ai:cacheGet', url),
   modelCachePut: (url, data) => ipcRenderer.invoke('ai:cachePut', url, data),
   matteStart: (spec) => ipcRenderer.invoke('export:matteStart', spec),
-  proxy: (p, kind, duration) => ipcRenderer.invoke('media:proxy', p, kind, duration),
+  proxy: (p, kind, duration, load) => ipcRenderer.invoke('media:proxy', p, kind, duration, ...withLoad(load)),
   onProxyProgress: (cb) => {
     const listener = (_e: Electron.IpcRendererEvent, p: string, progress: number) => cb(p, progress);
     ipcRenderer.on('media:proxyProgress', listener);
@@ -48,6 +52,7 @@ const api: VrApi = {
   },
 
   hwEncoders: () => ipcRenderer.invoke('export:hwEncoders'),
+  perfSet: (s) => ipcRenderer.invoke('perf:set', s),
   exportStart: (spec) => ipcRenderer.invoke('export:start', spec),
   exportFrame: (id, data) => ipcRenderer.invoke('export:frame', id, data),
   exportFinish: (id) => ipcRenderer.invoke('export:finish', id),
@@ -136,6 +141,7 @@ const api: VrApi = {
   closeNow: () => ipcRenderer.send('app:closeNow'),
   showItemInFolder: (p) => ipcRenderer.send('app:showItem', p),
   appInfo: () => ipcRenderer.invoke('app:info'),
+  systemLanguages: () => ipcRenderer.invoke('app:languages'),
   storageInfo: () => ipcRenderer.invoke('app:storage'),
   clearStorage: (kind) => ipcRenderer.invoke('app:clearStorage', kind),
   takeOpenFile: () => ipcRenderer.invoke('app:takeOpenFile'),

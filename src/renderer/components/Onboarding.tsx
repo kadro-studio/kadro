@@ -2,7 +2,8 @@
 // and a short guided tour of the window (Help → Tour repeats it).
 import { useEffect, useLayoutEffect, useState } from 'react';
 import { setLang, useLang, useT, type I18nKey } from '../i18n';
-import { setPrefs } from '../store/prefs';
+import { setPrefs, usePrefs } from '../store/prefs';
+import { toast } from '../store/editor';
 import { create } from 'zustand';
 import { Icon } from '../ui/Icon';
 import { Modal } from './Modal';
@@ -40,8 +41,14 @@ export function WelcomeDialog({ onClose }: { onClose: () => void }) {
     onClose();
     if (tour) setTimeout(startTour, 250);
   };
+  /** X, Esc or a click beside the window: the welcome is done, the mode stays as it is, and a toast says where Simple mode is. */
+  const dismiss = () => {
+    setPrefs({ onboarded: true });
+    onClose();
+    if (!usePrefs.getState().simpleMode) toast(t('welcome.closedOff'));
+  };
   return (
-    <Modal title={t('welcome.title', { app: APP_NAME })} onClose={() => choose(false, false)} width={620}>
+    <Modal title={t('welcome.title', { app: APP_NAME })} onClose={dismiss} width={620}>
       <div className="welcome-langs">
         {(['uk', 'ru', 'en'] as const).map((l) => (
           <button key={l} className={`chip ${lang === l ? 'active' : ''}`} onClick={() => setLang(l)}>

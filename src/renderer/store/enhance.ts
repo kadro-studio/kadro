@@ -1,6 +1,7 @@
 // Clip enhancement tools: stabilisation, noise reduction, loudness and layouts.
 import type { DenoiseOptions, StabilizeOptions } from '../../shared/api';
 import { api } from '../api';
+import { loadArg } from './perf';
 import { clipLabel, taggedName } from '../core/clipNames';
 import { contentSize } from '../core/geometry';
 import { setPropAt } from '../core/keyframes';
@@ -75,7 +76,7 @@ export async function stabilizeClip(clipId: string, opts: StabilizeOptions, onPr
   const task = startTask(onProgress, signal);
   try {
     if (task.cancelled()) return false;
-    const out = await api.stabilize(m.path, clip.in - head, used + head + tail, opts, task.id);
+    const out = await api.stabilize(m.path, clip.in - head, used + head + tail, opts, task.id, ...loadArg('copy'));
     // Cancelled while the copy was made (or just as it was done): it stays in the cache, unused.
     if (task.cancelled()) return false;
     const name = taggedName(label, 'enh.stabilized');
@@ -172,7 +173,7 @@ export async function smoothSlowMotion(
   const task = startTask(onProgress, signal);
   try {
     if (task.cancelled()) return false;
-    const out = await api.slowMotion(request.path, request.from, request.length, request.factor, mode, task.id);
+    const out = await api.slowMotion(request.path, request.from, request.length, request.factor, mode, task.id, ...loadArg('copy'));
     // Cancelled while the copy was made (or just as it was done): it stays in the cache, unused.
     if (task.cancelled()) return false;
     const [asset] = await importFiles([out], name);
@@ -217,7 +218,7 @@ export async function denoiseClip(clipId: string, opts: DenoiseOptions, onProgre
   const task = startTask(onProgress, signal);
   try {
     if (task.cancelled()) return false;
-    const out = await api.denoise(m.path, opts, task.id);
+    const out = await api.denoise(m.path, opts, task.id, ...loadArg('copy'));
     // Cancelled while the copy was made (or just as it was done): it stays in the cache, unused.
     if (task.cancelled()) return false;
     const name = taggedName(label, 'enh.denoised');

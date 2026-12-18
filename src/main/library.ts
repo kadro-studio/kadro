@@ -9,7 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import type { LibraryItem, LibraryKind, LibraryResult, LibrarySearch, ShadertoyShader } from '../shared/api';
 import { renameRetrying } from './fsretry';
 
-const UA = 'Kadro/0.1 (free open-source video editor)';
+const UA = 'Kadro/0.1 (free video editor)';
 const PAGE = 24;
 const MAX_DOWNLOAD = 1.5 * 1024 ** 3;
 

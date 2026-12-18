@@ -4,12 +4,16 @@ import { app } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ffmpegPath, ffprobePath, hwEncoders, run, tailLog } from './ffmpeg';
+import { ffmpegPath, ffprobePath, hwEncoders, run as runBase, tailLog, type RunOptions } from './ffmpeg';
+import { cleanLoad, decoderThreadArgs, encoderThreadArgs } from './load';
+import { withJobSlot } from './jobSlots';
+import type { LoadPriority, LoadSpec } from '../shared/api';
 // Every path from the renderer goes through localInput first: ffmpeg opens addresses as well as files.
 import { localInput } from './paths';
 import { renameRetrying } from './fsretry';
 import { LATE_SOUND, soundLead, soundSeek } from './timewarp';
 import { smoothCopySpan, usableLength } from '../shared/smoothCopy';
+import { needsIndexedCopy, WEBM_CODECS } from '../shared/liveMedia';
 import {
   WAVEFORM_RATE,
   type DenoiseOptions,
@@ -19,6 +23,11 @@ import {
   type MediaProbe,
   type StabilizeOptions,
 } from '../shared/api';
+
+/** ffmpeg's `run` with the process lowered to `priority` (Settings → Performance); options as given without one. */
+const runWith = (priority?: LoadPriority) => (bin: string, args: string[], opts: RunOptions = {}) =>
+  runBase(bin, args, priority ? { ...opts, priority } : opts);
+const run = runWith();
 
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.avif']);
 
@@ -292,6 +301,89 @@ export async function workPath(name: string): Promise<string> {
 }
 
 /**
+ * The key of a file's indexed copy: one copy per file and version of its bytes (size, time), whatever the
+ * spelling of its path (on Windows letter case and slashes do not make another file).
+ */
+function indexKey(file: string, st: fs.Stats): string {
+  const abs = path.resolve(file);
+  const id = process.platform === 'win32' ? abs.toLowerCase() : abs;
+  return crypto.createHash('sha1').update(`indexed|${id}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 20);
+}
+
+/** Room an indexed copy must leave on its disk beyond its own size (about the file's): no copy fills the disk. */
+const INDEX_SPARE_BYTES = 256 * 1024 * 1024;
+
+/** Bytes free for this user on the disk of `dir`; Infinity when the system does not say (the copy is then tried). */
+async function freeBytes(dir: string): Promise<number> {
+  try {
+    const s = await fs.promises.statfs(dir);
+    return Number(s.bavail) * Number(s.bsize);
+  } catch {
+    return Infinity;
+  }
+}
+
+/** Indexed copies being written, by their key: a second request for the same file (any spelling) waits for the first. */
+const indexJobs = new Map<string, Promise<string>>();
+/** What stops each indexed copy being written (stopIndexedCopies). */
+const indexStops = new Set<AbortController>();
+
+/**
+ * The file to edit instead of `file`, given its probe. A Matroska/WebM file written live (needsIndexedCopy: no
+ * duration, no index) gets a copy with the same packets plus its duration and an index (Cues): ffmpeg -c copy,
+ * made once per file and version of its bytes, kept in work/ as a processed copy (storage.ts), written first to
+ * `<key>.indexed.part.<ext>` in the cache root (a temp file the start-up sweep and Clear cache remove) and renamed
+ * when ffmpeg is done. The copy is a .webm when the file is one and holds only WebM codecs (the export then reads
+ * its sound as it read the file's: timewarp.ts soundSeek), else a .mkv. Any other file comes back as it is, and so
+ * does a file whose copy is not made: ffmpeg missing or failing, the file gone, not enough free space for the
+ * copy and 256 MB more, the app quitting (stopIndexedCopies). The preview plays the original then. The original
+ * is never changed, moved or deleted. Throws only for a path that is not a local file (localInput).
+ */
+export async function indexedMedia(file: string, info: MediaProbe): Promise<string> {
+  localInput(file);
+  if (!needsIndexedCopy(info)) return file;
+  let st: fs.Stats;
+  try {
+    st = await fs.promises.stat(file);
+  } catch {
+    return file; // gone since its probe: the caller keeps what it has
+  }
+  const key = indexKey(file, st);
+  const ext = path.extname(file).toLowerCase() === '.webm' && [info.videoCodec, info.audioCodec].every((c) => !c || WEBM_CODECS.has(c)) ? '.webm' : '.mkv';
+  const base = path.basename(file, path.extname(file)).replace(/[^\w.-]+/g, '_').slice(-60);
+  const out = path.join(cacheDir(), 'work', `${key}-${base}-indexed${ext}`);
+  const tmp = path.join(cacheDir(), `${key}.indexed.part${ext}`);
+  if (exists(out)) return out;
+  let job = indexJobs.get(key);
+  if (!job) {
+    const stop = new AbortController();
+    indexStops.add(stop);
+    job = (async () => {
+      try {
+        if ((await freeBytes(cacheDir())) < st.size + INDEX_SPARE_BYTES) throw new Error('not enough free disk space');
+        await fs.promises.mkdir(path.dirname(out), { recursive: true });
+        const r = await run(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-map', '0', '-c', 'copy', tmp], { signal: stop.signal });
+        return await finishOutput(tmp, out, r, 'Indexed copy');
+      } catch (e) {
+        await fs.promises.unlink(tmp).catch(() => undefined);
+        console.warn(`No indexed copy of ${file}: ${e instanceof Error ? e.message : String(e)}`);
+        return file;
+      } finally {
+        indexStops.delete(stop);
+        indexJobs.delete(key);
+      }
+    })();
+    indexJobs.set(key, job);
+  }
+  return job;
+}
+
+/** Stops the indexed copies being written (the app quits): their ffmpeg is killed and each request gets its original. */
+export function stopIndexedCopies(): void {
+  for (const stop of indexStops) stop.abort();
+}
+
+/**
  * The matrix the app reads a video's YUV with, the rule of yuvMatrix in engine/exporter.ts: the
  * file's tag when it has one, otherwise BT.709 from 720 lines up and BT.601 below.
  */
@@ -436,8 +528,10 @@ export async function reverseRange(
   duration: number,
   withAudio: boolean,
   onProgress: (p: number) => void,
+  load?: LoadSpec,
 ): Promise<string> {
   localInput(file);
+  const run = runWith(cleanLoad(load)?.priority);
   const info = await probe(file).catch(() => null);
   let from = start;
   let span = duration;
@@ -459,6 +553,7 @@ export async function reverseRange(
   // length (a copy made before it was held is named by the file's end, and is not returned again).
   const out = await cachePath(file, `.rev${Math.round(from * 1000)}_${Math.round((span + hold) * 1000)}${withAudio ? 'a' : 'n'}.mp4`);
   if (exists(out)) return out;
+  // Not in a job slot (design-a-load.md 4.3): short, asked for from the timeline, no task id to cancel it by.
   const gpu = (await hwEncoders()).includes('nvenc');
   const video = gpu
     ? ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '18', '-b:v', '0']
@@ -597,8 +692,10 @@ export async function stabilize(
   opts: StabilizeOptions,
   onProgress: (p: number) => void,
   signal?: AbortSignal,
+  load?: LoadSpec,
 ): Promise<string> {
   localInput(file);
+  const run = runWith(cleanLoad(load)?.priority);
   const smoothing = Math.round(4 + Math.max(0, Math.min(100, opts.smoothing)) * 0.56);
   // Only a smooth copy is looked into: any other file is read as before.
   const info = smoothCopySpan(file) !== null ? await probe(file).catch(() => null) : null;
@@ -608,44 +705,47 @@ export async function stabilize(
   const tag = `${Math.round(start * 1000)}_${Math.round(duration * 1000)}_${smoothing}${opts.zoom ? 'z' : ''}${hold > 0 ? 'h' : ''}`;
   const out = await cachePath(file, `.stab${tag}.mp4`);
   if (exists(out)) return out;
-  const dir = path.dirname(out);
-  // Filter options cannot hold a Windows drive path unescaped, so the
-  // transforms file is addressed by bare name from the cache directory.
-  const trf = `${path.basename(out)}.trf`;
-  const range = ['-ss', start.toFixed(6), '-t', duration.toFixed(6), '-i', file];
-  const progress = ['-progress', 'pipe:1', '-nostats'];
-  try {
-    // A stopped ffmpeg closes with code null (the analysis then throws, the second pass's finishOutput
-    // deletes its part file and throws); stopped between the passes, run rejects before it starts one.
-    const detect = await run(
-      ffmpegPath(),
-      ['-hide_banner', '-loglevel', 'error', '-y', ...range, '-map', '0:v:0', '-vf', [...pad, `vidstabdetect=shakiness=6:accuracy=15:result=${trf}`].join(','), ...progress, '-f', 'null', '-'],
-      { cwd: dir, onStdout: progressReader(duration, onProgress, 0, 0.45), signal },
-    );
-    if (detect.code !== 0) throw new Error(tailLog(detect.stderr) || 'Motion analysis failed');
-    const vf = [
-      ...pad,
-      `vidstabtransform=input=${trf}:smoothing=${smoothing}:optzoom=${opts.zoom ? 1 : 0}:zoomspeed=0.2:interpol=bicubic:crop=black`,
-      'unsharp=5:5:0.6:3:3:0.3',
-      'format=yuv420p',
-    ].join(',');
-    const tmp = `${out}.part.mp4`;
-    const r = await run(
-      ffmpegPath(),
-      [
-        '-hide_banner', '-loglevel', 'error', '-y', ...range,
-        '-map', '0:v:0', '-map', '0:a:0?', '-vf', vf,
-        ...(await videoEncoderArgs(17)), '-c:a', 'aac', '-b:a', '192k',
-        '-movflags', '+faststart', ...progress, tmp,
-      ],
-      { cwd: dir, onStdout: progressReader(duration, onProgress, 0.45, 0.55), signal },
-    );
-    await finishOutput(tmp, out, r, 'Stabilization');
-    onProgress(1);
-    return out;
-  } finally {
-    await fs.promises.unlink(path.join(dir, trf)).catch(() => undefined);
-  }
+  // Waits for its turn (Settings → Performance); Cancel takes it out of the queue.
+  return withJobSlot(async () => {
+    const dir = path.dirname(out);
+    // Filter options cannot hold a Windows drive path unescaped, so the
+    // transforms file is addressed by bare name from the cache directory.
+    const trf = `${path.basename(out)}.trf`;
+    const range = ['-ss', start.toFixed(6), '-t', duration.toFixed(6), '-i', file];
+    const progress = ['-progress', 'pipe:1', '-nostats'];
+    try {
+      // A stopped ffmpeg closes with code null (the analysis then throws, the second pass's finishOutput
+      // deletes its part file and throws); stopped between the passes, run rejects before it starts one.
+      const detect = await run(
+        ffmpegPath(),
+        ['-hide_banner', '-loglevel', 'error', '-y', ...range, '-map', '0:v:0', '-vf', [...pad, `vidstabdetect=shakiness=6:accuracy=15:result=${trf}`].join(','), ...progress, '-f', 'null', '-'],
+        { cwd: dir, onStdout: progressReader(duration, onProgress, 0, 0.45), signal },
+      );
+      if (detect.code !== 0) throw new Error(tailLog(detect.stderr) || 'Motion analysis failed');
+      const vf = [
+        ...pad,
+        `vidstabtransform=input=${trf}:smoothing=${smoothing}:optzoom=${opts.zoom ? 1 : 0}:zoomspeed=0.2:interpol=bicubic:crop=black`,
+        'unsharp=5:5:0.6:3:3:0.3',
+        'format=yuv420p',
+      ].join(',');
+      const tmp = `${out}.part.mp4`;
+      const r = await run(
+        ffmpegPath(),
+        [
+          '-hide_banner', '-loglevel', 'error', '-y', ...range,
+          '-map', '0:v:0', '-map', '0:a:0?', '-vf', vf,
+          ...(await videoEncoderArgs(17)), '-c:a', 'aac', '-b:a', '192k',
+          '-movflags', '+faststart', ...progress, tmp,
+        ],
+        { cwd: dir, onStdout: progressReader(duration, onProgress, 0.45, 0.55), signal },
+      );
+      await finishOutput(tmp, out, r, 'Stabilization');
+      onProgress(1);
+      return out;
+    } finally {
+      await fs.promises.unlink(path.join(dir, trf)).catch(() => undefined);
+    }
+  }, { signal, front: true });
 }
 
 /**
@@ -664,8 +764,10 @@ export async function slowMotion(
   mode: 'flow' | 'blend',
   onProgress: (p: number) => void,
   signal?: AbortSignal,
+  load?: LoadSpec,
 ): Promise<string> {
   localInput(file);
+  const run = runWith(cleanLoad(load)?.priority);
   const k = Math.max(2, Math.min(8, Math.round(factor)));
   const info = await probe(file);
   const fps = info.fps > 0 ? Math.min(60, info.fps) : 30;
@@ -673,27 +775,30 @@ export async function slowMotion(
   const tag = `${Math.round(start * 1000)}_${Math.round(duration * 1000)}_${k}${mode}`;
   const out = await cachePath(file, `.slow${tag}.mp4`);
   if (exists(out)) return out;
-  const interpolate = mode === 'flow' ? `minterpolate=fps=${(fps * k).toFixed(4)}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1` : `minterpolate=fps=${(fps * k).toFixed(4)}:mi_mode=blend`;
-  // Motion estimation on a picture larger than Full HD would take minutes per second of video.
-  // The encoders take only even sizes: an odd width up to Full HD (853×480) becomes the next even one
-  // (854×480; the height follows with -2). Every other width keeps the expression it always had.
-  const width = info.width > 0 && info.width <= 1920 && info.width % 2 === 1 ? String(info.width + 1) : `'min(iw,1920)'`;
-  const vf = [`scale=${width}:-2:flags=bicubic`, interpolate, `setpts=${k}*PTS`, 'format=yuv420p'].join(',');
-  const tmp = `${out}.part.mp4`;
-  const r = await run(
-    ffmpegPath(),
-    [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-ss', start.toFixed(6), '-t', duration.toFixed(6), '-i', file,
-      '-map', '0:v:0', '-an', '-vf', vf, '-r', fps.toFixed(4),
-      ...(await videoEncoderArgs(16)), '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp,
-    ],
-    // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
-    { onStdout: progressReader(duration * k, onProgress), signal },
-  );
-  await finishOutput(tmp, out, r, 'Slow motion');
-  onProgress(1);
-  return out;
+  // Waits for its turn (Settings → Performance); Cancel takes it out of the queue.
+  return withJobSlot(async () => {
+    const interpolate = mode === 'flow' ? `minterpolate=fps=${(fps * k).toFixed(4)}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1` : `minterpolate=fps=${(fps * k).toFixed(4)}:mi_mode=blend`;
+    // Motion estimation on a picture larger than Full HD would take minutes per second of video.
+    // The encoders take only even sizes: an odd width up to Full HD (853×480) becomes the next even one
+    // (854×480; the height follows with -2). Every other width keeps the expression it always had.
+    const width = info.width > 0 && info.width <= 1920 && info.width % 2 === 1 ? String(info.width + 1) : `'min(iw,1920)'`;
+    const vf = [`scale=${width}:-2:flags=bicubic`, interpolate, `setpts=${k}*PTS`, 'format=yuv420p'].join(',');
+    const tmp = `${out}.part.mp4`;
+    const r = await run(
+      ffmpegPath(),
+      [
+        '-hide_banner', '-loglevel', 'error', '-y',
+        '-ss', start.toFixed(6), '-t', duration.toFixed(6), '-i', file,
+        '-map', '0:v:0', '-an', '-vf', vf, '-r', fps.toFixed(4),
+        ...(await videoEncoderArgs(16)), '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp,
+      ],
+      // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
+      { onStdout: progressReader(duration * k, onProgress), signal },
+    );
+    await finishOutput(tmp, out, r, 'Slow motion');
+    onProgress(1);
+    return out;
+  }, { signal, front: true });
 }
 
 const MP4_VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'mpeg4']);
@@ -712,8 +817,9 @@ const AFFTDN_DELAY = 0.025;
  * ('.dn<nr>[v].<ext>': sound 25 ms late, a transparent VP9 made opaque) are not
  * used again. Aborting `signal` stops ffmpeg: the call then fails and leaves no file.
  */
-export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p: number) => void, signal?: AbortSignal): Promise<string> {
+export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p: number) => void, signal?: AbortSignal, load?: LoadSpec): Promise<string> {
   localInput(file);
+  const run = runWith(cleanLoad(load)?.priority);
   const info = await probe(file);
   const strength = Math.max(0, Math.min(100, opts.strength));
   const nr = Math.round(6 + strength * 0.3);
@@ -735,20 +841,23 @@ export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p
   const ext = !video ? '.m4a' : alphaWebm ? '.webm' : MP4_VIDEO.has(info.videoCodec ?? '') ? '.mp4' : quickTime ? '.mov' : '.mkv';
   const out = await cachePath(file, `.dn${nr}${opts.voice ? 'v' : ''}s${ext}`);
   if (exists(out)) return out;
-  const tmp = `${out}.part${ext}`;
-  // The sound comes from an input of its own, opened as the export opens a clip's sound: next to a copied
-  // picture ffmpeg would keep the AAC priming of a Matroska file at its start (21 ms late).
-  const args = ['-hide_banner', '-loglevel', 'error', '-y'];
-  if (video) args.push('-i', file, ...soundSeek(file, 0), '-i', file, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy');
-  else args.push(...soundSeek(file, 0), '-i', file, '-map', '0:a:0', '-vn');
-  args.push('-af', filters.join(','), ...(ext === '.webm' ? ['-c:a', 'libopus'] : ['-c:a', 'aac']), '-b:a', '192k');
-  if (ext !== '.mkv' && ext !== '.webm') args.push('-movflags', '+faststart');
-  args.push('-progress', 'pipe:1', '-nostats', tmp);
-  // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
-  const r = await run(ffmpegPath(), args, { onStdout: progressReader(info.duration, onProgress), signal });
-  await finishOutput(tmp, out, r, 'Noise reduction');
-  onProgress(1);
-  return out;
+  // Waits for its turn (Settings → Performance); Cancel takes it out of the queue.
+  return withJobSlot(async () => {
+    const tmp = `${out}.part${ext}`;
+    // The sound comes from an input of its own, opened as the export opens a clip's sound: next to a copied
+    // picture ffmpeg would keep the AAC priming of a Matroska file at its start (21 ms late).
+    const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+    if (video) args.push('-i', file, ...soundSeek(file, 0), '-i', file, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy');
+    else args.push(...soundSeek(file, 0), '-i', file, '-map', '0:a:0', '-vn');
+    args.push('-af', filters.join(','), ...(ext === '.webm' ? ['-c:a', 'libopus'] : ['-c:a', 'aac']), '-b:a', '192k');
+    if (ext !== '.mkv' && ext !== '.webm') args.push('-movflags', '+faststart');
+    args.push('-progress', 'pipe:1', '-nostats', tmp);
+    // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
+    const r = await run(ffmpegPath(), args, { onStdout: progressReader(info.duration, onProgress), signal });
+    await finishOutput(tmp, out, r, 'Noise reduction');
+    onProgress(1);
+    return out;
+  }, { signal, front: true });
 }
 
 /**
@@ -809,27 +918,52 @@ function proxyJob(out: string, onProgress: (p: number) => void, make: (report: (
 }
 
 /**
+ * A proxy's `work` in a job slot (Settings → Performance: job limit, hold during an export). While it waits
+ * for its turn its progress is -1 (the media panel says so), and 0 when it starts.
+ */
+function proxySlot(report: (p: number) => void, work: () => Promise<string>): Promise<string> {
+  let waited = false;
+  return withJobSlot(
+    () => {
+      if (waited) report(0);
+      return work();
+    },
+    {
+      onQueued: () => {
+        waited = true;
+        report(-1);
+      },
+    },
+  );
+}
+
+/**
  * Transcodes media Chromium cannot play into an H.264/AAC (or AAC-only) proxy. A video
  * with alpha (ProRes 4444, QuickTime Animation, GIF, a VP8/VP9 WebM with alpha, read
  * with libvpx as the export reads it) gets a VP9 WebM with its alpha ('.proxy.webm',
- * Opus sound), so the preview shows it transparent as the export does.
+ * Opus sound), so the preview shows it transparent as the export does. It waits for its turn
+ * (proxySlot); `load` (Settings → Performance) gives a video's decoder and encoder their threads,
+ * and every ffmpeg of it its priority.
  */
 export async function proxy(
   file: string,
   kind: MediaKind,
   duration: number,
   onProgress: (p: number) => void,
+  load?: LoadSpec,
 ): Promise<string> {
   localInput(file);
+  const l = cleanLoad(load);
+  const run = runWith(l?.priority);
   if (kind === 'image') {
     const png = await cachePath(file, '.proxy.png');
     if (exists(png)) return png;
-    return proxyJob(png, onProgress, async (report) => {
+    return proxyJob(png, onProgress, (report) => proxySlot(report, async () => {
       const r = await run(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-frames:v', '1', png]);
       if (r.code !== 0 || !exists(png)) throw new Error(tailLog(r.stderr) || 'Image conversion failed');
       report(1);
       return png;
-    });
+    }));
   }
   const audioOnly = kind === 'audio';
   // A file ffprobe cannot read gets the H.264 proxy, as before.
@@ -838,11 +972,11 @@ export async function proxy(
   const ext = audioOnly ? '.m4a' : alpha ? '.webm' : '.mp4';
   const out = await cachePath(file, `.proxy${ext}`);
   if (exists(out)) return out;
-  return proxyJob(out, onProgress, async (report) => {
+  return proxyJob(out, onProgress, (report) => proxySlot(report, async () => {
     const tmp = `${out}.part${ext}`;
     // ffmpeg's own VP8/VP9 decoders drop the alpha plane: such a picture is read with libvpx (alphaDecoder
     // gives nothing for any other file, so its arguments stay as they were).
-    const args = ['-hide_banner', '-loglevel', 'error', '-y', ...alphaDecoder(info), '-i', file];
+    const args = ['-hide_banner', '-loglevel', 'error', '-y', ...decoderThreadArgs(kind === 'video' ? l : undefined), ...alphaDecoder(info), '-i', file];
     if (audioOnly) {
       args.push('-vn', '-c:a', 'aac', '-b:a', '192k', '-ac', '2');
     } else if (alpha) {
@@ -851,7 +985,7 @@ export async function proxy(
       args.push(
         '-map', '0:v:0', '-map', '0:a:0?',
         '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', '-b:v', '0', '-crf', '32',
-        '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1', '-g', '30',
+        '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1', ...encoderThreadArgs('libvpx-vp9', l), '-g', '30',
         '-vf', "scale=-2:'min(1080,ih)'",
         '-c:a', 'libopus', '-b:a', '160k', '-ac', '2',
       );
@@ -863,7 +997,7 @@ export async function proxy(
         : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22'];
       args.push(
         '-map', '0:v:0', '-map', '0:a:0?',
-        ...video, '-pix_fmt', 'yuv420p', '-g', '30',
+        ...video, ...encoderThreadArgs(video[1], l), '-pix_fmt', 'yuv420p', '-g', '30',
         '-vf', "scale=-2:'min(1080,ih)'",
         '-c:a', 'aac', '-b:a', '160k', '-ac', '2',
       );
@@ -875,5 +1009,5 @@ export async function proxy(
     await finishOutput(tmp, out, r, 'Proxy transcode');
     report(1);
     return out;
-  });
+  }));
 }

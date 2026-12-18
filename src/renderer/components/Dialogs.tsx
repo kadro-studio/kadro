@@ -114,6 +114,38 @@ const BUILTIN_EXPORTS: (Omit<ExportPreset, 'name'> & { nameKey: I18nKey })[] = [
 ];
 const AUDIO_RATES = [96, 128, 160, 192, 256, 320];
 
+type ProjectSize = { width: number; height: number; fps: number };
+/** The heights the Resolution list offers for a project of this height. */
+function heightChoices(projectHeight: number): number[] {
+  const list = new Set([projectHeight, ...HEIGHTS.filter((x) => x <= Math.max(projectHeight, 2160))]);
+  return [...list].sort((a, b) => b - a);
+}
+/** What choosing a preset puts in the fields, for a project of this size (`short` is the shorter side). */
+function presetFields(p: Pick<ExportPreset, 'format' | 'short' | 'fps' | 'quality' | 'bitrate' | 'audioBitrate'>, s: ProjectSize) {
+  const landscape = s.width >= s.height;
+  const height = p.short <= 0 ? s.height : landscape ? p.short : even((p.short * s.height) / s.width);
+  return {
+    format: p.format,
+    height,
+    customHeight: !heightChoices(s.height).includes(height),
+    fps: p.fps > 0 ? p.fps : s.fps,
+    quality: p.quality,
+    bitrate: p.bitrate ?? null,
+    audioBitrate: p.audioBitrate ?? 0,
+  };
+}
+/**
+ * Simple mode opens the window on a ready preset: YouTube 1080p for a wide project, TikTok, Reels, Shorts for a tall
+ * or square one. A preset that would lower the project's frame rate is not used (TikTok, Reels, Shorts is 30 fps, so a
+ * tall or square project at 50 or 60 fps): the window then opens on Custom settings at the project's size and rate.
+ */
+function simpleStart(s: ProjectSize) {
+  const id = s.width > s.height ? 'b:youtube' : 'b:social';
+  const p = BUILTIN_EXPORTS.find((x) => x.id === id);
+  if (!p || (p.fps > 0 && p.fps < s.fps)) return null;
+  return { id, ...presetFields(p, s) };
+}
+
 /** The short reason of each read problem (core/readProblem.ts PROBLEM_TEXT): the export window says it when it renders. */
 const READ_PROBLEM: Record<ReadProblem, I18nKey> = { notFound: 'beat.errNotFound', noSound: 'beat.errNoSound', unreadable: 'beat.errUnreadable' };
 
@@ -137,21 +169,26 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   const filePath = useEditor((s) => s.filePath);
   const s = project.settings;
   const duration = projectDuration(project);
-  const [format, setFormat] = useState<ExportFormat>('mp4');
-  const [height, setHeight] = useState<number>(s.height);
-  const [customHeight, setCustomHeight] = useState(false);
-  const [fps, setFps] = useState<number>(s.fps);
-  const [quality, setQuality] = useState<ExportQuality>('high');
+  // Simple mode opens on a ready preset, filled in as choosing it fills the fields; the other mode on Custom settings.
+  // Only the first render's value counts (the initial values below).
+  const simple = usePrefs((p) => p.simpleMode);
+  const initial = simple ? simpleStart(s) : null;
+  const [format, setFormat] = useState<ExportFormat>(initial?.format ?? 'mp4');
+  const [height, setHeight] = useState<number>(initial?.height ?? s.height);
+  const [customHeight, setCustomHeight] = useState(initial?.customHeight ?? false);
+  const [fps, setFps] = useState<number>(initial?.fps ?? s.fps);
+  const [quality, setQuality] = useState<ExportQuality>(initial?.quality ?? 'high');
   /** Target video bitrate in Mbit/s; null uses the quality level. */
-  const [bitrate, setBitrate] = useState<number | null>(null);
+  const [bitrate, setBitrate] = useState<number | null>(initial?.bitrate ?? null);
   /** 0 = the format's default. */
-  const [audioBitrate, setAudioBitrate] = useState(0);
-  const [presetId, setPresetId] = useState('');
+  const [audioBitrate, setAudioBitrate] = useState(initial?.audioBitrate ?? 0);
+  const [presetId, setPresetId] = useState(initial?.id ?? '');
   const myPresets = usePresets((p) => p.exports);
   const [outPath, setOutPath] = useState('');
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ExportOutcome | null>(null);
+  const [paused, setPaused] = useState(false);
   const token = useRef<CancelToken>({ cancelled: false });
   const encoder = usePrefs((p) => p.encoder);
   // Plain values from the store: an object built in the selector would change on every read.
@@ -170,9 +207,6 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   const usesEncoderChoice = format === 'mp4' || format === 'mp4-hevc';
   const supportsBitrate = format === 'mp4' || format === 'mp4-hevc' || format === 'webm';
   const supportsAudioRate = format === 'mp4' || format === 'mp4-hevc' || format === 'webm' || format === 'mp3';
-  const landscape = s.width >= s.height;
-  const heightForShort = (short: number) => (short <= 0 ? s.height : landscape ? short : even((short * s.height) / s.width));
-
   /** Any manual change leaves the chosen preset. */
   const manual = <T,>(fn: (v: T) => void) => (v: T) => {
     fn(v);
@@ -183,14 +217,14 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     setPresetId(id);
     const p = BUILTIN_EXPORTS.find((x) => x.id === id) ?? myPresets.find((x) => x.id === id);
     if (!p) return;
-    setFormat(p.format);
-    const nextHeight = heightForShort(p.short);
-    setHeight(nextHeight);
-    setCustomHeight(!heights.includes(nextHeight));
-    setFps(p.fps > 0 ? p.fps : s.fps);
-    setQuality(p.quality);
-    setBitrate(p.bitrate ?? null);
-    setAudioBitrate(p.audioBitrate ?? 0);
+    const f = presetFields(p, s);
+    setFormat(f.format);
+    setHeight(f.height);
+    setCustomHeight(f.customHeight);
+    setFps(f.fps);
+    setQuality(f.quality);
+    setBitrate(f.bitrate);
+    setAudioBitrate(f.audioBitrate);
   };
 
   const saveAsPreset = async () => {
@@ -229,10 +263,7 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     }
   }, [format]);
 
-  const heights = useMemo(() => {
-    const list = new Set([s.height, ...HEIGHTS.filter((x) => x <= Math.max(s.height, 2160))]);
-    return [...list].sort((a, b) => b - a);
-  }, [s.height]);
+  const heights = useMemo(() => heightChoices(s.height), [s.height]);
 
   const browse = async () => {
     const base = (project.name || 'video').replace(/[\\/:*?"<>|]/g, '_');
@@ -249,6 +280,7 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
       target = p;
     }
     token.current = { cancelled: false };
+    setPaused(false);
     setRunning(true);
     setResult(null);
     setProgress(null);
@@ -304,9 +336,24 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
       width={560}
       footer={
         running ? (
-          <button className="btn danger" onClick={() => (token.current.cancelled = true)}>
-            {t('export.cancel')}
-          </button>
+          <>
+            {!audioOnly && progress?.phase === 'render' && progress.frame > 0 && (
+              <button
+                className="btn"
+                onClick={() => {
+                  const next = !paused;
+                  token.current.paused = next;
+                  setPaused(next);
+                }}
+              >
+                <Icon name={paused ? 'play' : 'pause'} size={16} />
+                {t(paused ? 'export.resume' : 'export.pause')}
+              </button>
+            )}
+            <button className="btn danger" onClick={() => (token.current.cancelled = true)}>
+              {t('export.cancel')}
+            </button>
+          </>
         ) : (
           <>
             <button className="btn" onClick={onClose}>
@@ -534,9 +581,11 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
                 ? t('beat.working')
                 : progress?.phase === 'finish'
                   ? t('export.encoding')
-                  : t('export.rendering', { n: progress?.frame ?? 0, total: progress?.total ?? 0 })}
+                  : progress?.paused
+                    ? t('export.paused', { n: progress.frame, total: progress.total })
+                    : t('export.rendering', { n: progress?.frame ?? 0, total: progress?.total ?? 0 })}
             </span>
-            <span>{progress && progress.phase === 'render' && progress.frame > 0 ? t('export.eta', { fps: progress.fps.toFixed(1), eta }) : ''}</span>
+            <span>{progress && progress.phase === 'render' && progress.frame > 0 && !progress.paused ? t('export.eta', { fps: progress.fps.toFixed(1), eta }) : ''}</span>
           </div>
         </div>
       )}

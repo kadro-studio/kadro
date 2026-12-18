@@ -1,5 +1,6 @@
 // AI features built on the worker: automatic subtitles and background removal.
 import { api } from '../api';
+import { loadField } from '../store/perf';
 import { mediaUrl } from '../../shared/api';
 import { clipEnd, defaultTextStyle, findClip, makeClip, makeTrack, mediaMap, nextTrackName, projectDuration } from '../core/project';
 import { clipHasAudio } from '../core/scene';
@@ -16,35 +17,26 @@ import { grabFrozenFrame, placeFrozenFrame, type PictureEdges } from '../store/a
 import { asTool, toolFailText } from '../store/readFail';
 import { clipLabel } from '../core/clipNames';
 import { swapClipMedia } from '../core/mediaswap';
+import { captionLines, wrapCaption } from './captions';
 import { matte, transcribe } from './client';
-import { MATTE_MODEL, type AiProgress, type AsrChunk } from './protocol';
+import { loadSystemLanguages, resolveAsrLanguage } from './languages';
+import { ASR_SAMPLE_RATE, MATTE_MODEL, type AiProgress, type AsrChunk } from './protocol';
 
 export interface CancelFlag {
   cancelled: boolean;
 }
 
-const MAX_LINE = 42;
+/** Shortest time a caption stays on screen, and between the starts of two captions (seconds). */
+const MIN_CAPTION = 0.6;
 
-/** Breaks a caption into at most two balanced lines. */
-function wrapCaption(text: string): string {
-  if (text.length <= MAX_LINE) return text;
-  const words = text.split(/\s+/);
-  let best = text;
-  let bestDiff = Infinity;
-  for (let i = 1; i < words.length; i++) {
-    const a = words.slice(0, i).join(' ');
-    const b = words.slice(i).join(' ');
-    const diff = Math.abs(a.length - b.length);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = `${a}\n${b}`;
-    }
-  }
-  return best;
-}
-
-/** Adds subtitle text clips on a new top video track as one undo step. */
-export function placeSubtitles(chunks: AsrChunk[], offset: number, speed: number, wrap = true): number {
+/**
+ * Adds subtitle text clips on a new top video track as one undo step. A caption lasts at least MIN_CAPTION.
+ * `onTime` (automatic subtitles): each caption starts when its words do (MIN_CAPTION after the one before it at
+ * the earliest) and is never moved later because the one before it runs long: that one ends where this one
+ * starts. Otherwise (an imported file), and for a segment that starts before the one before it (out of order),
+ * a caption waits until the one before it ends, as before.
+ */
+export function placeSubtitles(chunks: AsrChunk[], offset: number, speed: number, wrap = true, onTime = false): number {
   const p = useEditor.getState().project;
   const { width, height } = p.settings;
   const k = Math.min(width, height) / 1080;
@@ -55,8 +47,11 @@ export function placeSubtitles(chunks: AsrChunk[], offset: number, speed: number
   const clips: Clip[] = [];
   let lastEnd = 0;
   for (const c of chunks) {
-    const start = Math.max(lastEnd, offset + c.start / speed);
-    const end = Math.max(start + 0.6, offset + c.end / speed);
+    const prev = clips[clips.length - 1];
+    const own = offset + c.start / speed;
+    const start = onTime && prev && own >= prev.start ? Math.max(prev.start + MIN_CAPTION, own) : Math.max(lastEnd, own);
+    const end = Math.max(start + MIN_CAPTION, offset + c.end / speed);
+    if (prev && lastEnd > start) prev.duration = start - prev.start;
     const content = wrap ? wrapCaption(c.text) : c.text;
     const clip = makeClip('text', { name: content.split('\n')[0], start, duration: end - start, text: { ...style, content } });
     clip.transform.y = Math.round(preset.y * height);
@@ -110,13 +105,17 @@ export async function autoSubtitles(
     }
   }
   if (audio.length < 1600) throw new Error(t('ai.noAudio'));
-  const chunks = await transcribe(audio, opts.model, opts.language, onProgress);
+  // Whisper detects no language: a run without one ('auto' of older versions, null) uses the device's.
+  const language = resolveAsrLanguage(opts.language, await loadSystemLanguages());
+  // The samples go to the worker (transferred, so `audio` is empty afterwards): the length first, for the seams.
+  const seconds = audio.length / ASR_SAMPLE_RATE;
+  const chunks = captionLines(await transcribe(audio, opts.model, language, onProgress), seconds);
   // Along a speed curve each phrase is placed where its words are actually heard.
   if (curved) {
     const clip = curved;
-    return placeSubtitles(chunks.map((c) => ({ ...c, start: localAtSource(clip, c.start), end: localAtSource(clip, c.end) })), offset, 1);
+    return placeSubtitles(chunks.map((c) => ({ ...c, start: localAtSource(clip, c.start), end: localAtSource(clip, c.end) })), offset, 1, true, true);
   }
-  return placeSubtitles(chunks, offset, speed);
+  return placeSubtitles(chunks, offset, speed, true, true);
 }
 
 function srtTime(t0: number): string {
@@ -243,7 +242,7 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
   const mh = Math.max(2, Math.round((m.height * scale) / 2) * 2);
   const total = Math.max(1, Math.round(sourceDuration * fps));
   const out = await api.workPath(`${base}-nobg.webm`);
-  const dec = await asTool(mediaWorker.decoderOpen({ path: m.path, sourceIn: clip.in, speed: 1, fps, width: mw, height: mh, duration: sourceDuration, format: 'rgba' }), label);
+  const dec = await asTool(mediaWorker.decoderOpen({ path: m.path, sourceIn: clip.in, speed: 1, fps, width: mw, height: mh, duration: sourceDuration, format: 'rgba', ...loadField('copy') }), label);
   const job = await asTool(
     mediaWorker.matteStart({
       source: m.path,
@@ -254,6 +253,7 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
       matteHeight: mh,
       withAudio: m.hasAudio,
       outPath: out,
+      ...loadField('copy'),
     }),
     label,
   );

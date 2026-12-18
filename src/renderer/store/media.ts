@@ -1,15 +1,18 @@
 // Importing media and preparing it for editing: probing, thumbnails,
 // filmstrips, waveforms and (when Chromium can't play a file) proxies.
+import { produce } from 'immer';
 import { api } from '../api';
 import { mediaUrl, type MediaProbe } from '../../shared/api';
+import { needsIndexedCopy } from '../../shared/liveMedia';
 import { emptySlot, findClip, mediaMap, uid } from '../core/project';
 import { clipHasAudio } from '../core/scene';
 import type { MediaAsset, MediaRuntime, Project } from '../core/types';
 import { getWaveform, setWaveform } from '../engine/waveforms';
 import { t, type I18nKey } from '../i18n';
 import { musicWithoutBeats, projectUsesBeat } from './beats';
-import { edit, setRuntime, toast, useEditor } from './editor';
+import { edit, setRuntime, toast, toastUntil, useEditor } from './editor';
 import { usePrefs } from './prefs';
+import { loadArg } from './perf';
 import { readFailReason } from './readFail';
 import { installMods } from './mods';
 import { addUserFonts } from './userFonts';
@@ -151,6 +154,24 @@ function dropMade(mediaId: string, patch: Partial<MediaRuntime> = {}): void {
   }
 }
 
+/**
+ * Makes a media's indexed copy again from the file it was made from (MediaAsset.original), when the copy is gone
+ * (Settings, Storage: the processed copies cleared) and that file is still where it was: the same file and version
+ * give the same copy at the same path, so the project does not change. False when no copy comes back at that path
+ * (no original, the original gone or changed, a project from another computer): the media is missing then, as any
+ * media whose file is gone.
+ */
+async function madeAgain(asset: MediaAsset): Promise<boolean> {
+  if (!asset.original) return false;
+  try {
+    if (!(await api.exists(asset.original))) return false;
+    const f = await fileToEdit(asset.original);
+    return samePath(f.path, asset.path) && (await api.exists(asset.path));
+  } catch {
+    return false;
+  }
+}
+
 /** Builds session-only data for a media asset. Safe to call again (results are cached on disk). */
 export async function analyzeMedia(asset: MediaAsset, info: MediaProbe | null = null): Promise<void> {
   const run = {};
@@ -172,7 +193,7 @@ export async function analyzeMedia(asset: MediaAsset, info: MediaProbe | null = 
     return;
   }
   setRuntime(asset.id, { status: 'pending', error: null, beatError: null });
-  if (!(await api.exists(asset.path))) {
+  if (!(await api.exists(asset.path)) && !(asset.original && (await madeAgain(asset)))) {
     // What was made from the file goes with it: the preview, the timeline and the tools that read the wave
     // (Duck under voice) treat it as gone, as the Media panel and export do (a proxy left in the cache would
     // keep it playing).
@@ -197,7 +218,7 @@ export async function analyzeMedia(asset: MediaAsset, info: MediaProbe | null = 
   try {
     if (await needsProxy(asset, info)) {
       put({ status: 'proxying', progress: 0, proxyRequired: true });
-      const proxyPath = await api.proxy(asset.path, asset.kind, asset.duration);
+      const proxyPath = await api.proxy(asset.path, asset.kind, asset.duration, ...loadArg('proxy'));
       put({ proxyPath, status: 'ready', progress: 1 });
     } else if (current()) {
       // A proxy the media got because the preview could not play its file is not one the user chose to
@@ -276,7 +297,7 @@ export async function createEditingProxy(mediaId: string): Promise<void> {
   if (!m || m.kind !== 'video' || rt?.optimizing || rt?.proxyPath) return;
   setRuntime(mediaId, { optimizing: true, progress: 0 });
   try {
-    const proxyPath = await api.proxy(m.path, m.kind, m.duration);
+    const proxyPath = await api.proxy(m.path, m.kind, m.duration, ...loadArg('proxy'));
     // Found missing or pointed at another file meanwhile: this proxy does not show the media any more
     // (the same bytes moved elsewhere it still does).
     const s = useEditor.getState();
@@ -297,6 +318,124 @@ export async function createEditingProxy(mediaId: string): Promise<void> {
 export function removeEditingProxy(mediaId: string): void {
   const rt = useEditor.getState().runtime[mediaId];
   if (rt && !rt.proxyRequired) setRuntime(mediaId, { proxyPath: null });
+}
+
+/** From this size on an indexed copy can take a second or more (it is written at the disk's speed): a toast says at once that it is made. */
+const PREPARE_NOTICE_BYTES = 100 * 1024 * 1024;
+/** A smaller file's copy still being made after this long gets the same toast (a slow disk, a busy computer). */
+const PREPARE_NOTICE_MS = 700;
+
+/** A picked file as Kadro edits it (fileToEdit). */
+export interface FileToEdit {
+  /** The file the media points at: the indexed copy of a live Matroska/WebM file, else the file picked. */
+  path: string;
+  /** The probe of that file, named after the file picked (the copy's name means nothing to the user). */
+  info: MediaProbe;
+  /** The file picked, when `path` is its indexed copy (MediaAsset.original); absent otherwise. */
+  original?: string;
+  /** The probe of the file picked itself (for a live file: duration 0, its own size). */
+  picked: MediaProbe;
+}
+
+/**
+ * The probe of a picked file and the file to edit: import, relink, a template slot filled, an old project's
+ * recording repaired on load, and a copy made again (analyzeMedia). A Matroska/WebM file written live (a
+ * voice-over, a browser or OBS recording) has no duration and no index, so its indexed copy is used (api.indexed).
+ * While the copy is made a toast says the file is being prepared: at once for a large file, after a moment for a
+ * smaller one whose copy is slow; it stays as long as a toast stays and, beyond that, until the copy is ready.
+ * When the copy is not made or cannot be read: the file itself, with what ffprobe said (duration 0: the preview
+ * plays it all the same), and no message. Throws what api.probe throws for the picked file.
+ */
+export async function fileToEdit(path: string): Promise<FileToEdit> {
+  const picked = await api.probe(path);
+  if (!needsIndexedCopy(picked)) return { path, info: picked, picked };
+  let ready!: () => void;
+  const copied = new Promise<void>((r) => {
+    ready = () => r();
+  });
+  const notice = () => toastUntil(t('media.preparing', { name: picked.name }), copied);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (picked.size >= PREPARE_NOTICE_BYTES) notice();
+  else timer = setTimeout(notice, PREPARE_NOTICE_MS);
+  try {
+    const copy = await api.indexed(path, picked);
+    if (typeof copy !== 'string' || !copy || samePath(copy, path)) return { path, info: picked, picked };
+    const info = await api.probe(copy);
+    if (!(info.duration > 0)) return { path, info: picked, picked };
+    return { path: copy, info: { ...info, name: picked.name }, original: path, picked };
+  } catch {
+    return { path, info: picked, picked };
+  } finally {
+    if (timer) clearTimeout(timer);
+    ready();
+  }
+}
+
+/** A new media of a picked file (assetFromProbe), with the file picked when the media edits its indexed copy. */
+export function assetFromFile(f: FileToEdit): MediaAsset {
+  const asset = assetFromProbe(f.info, f.path);
+  return f.original ? { ...asset, original: f.original } : asset;
+}
+
+/** File names a live Matroska/WebM recording has. */
+const MATROSKA_FILE = /\.(webm|mkv|mka|weba)$/i;
+
+/**
+ * Puts `fix` into media `id` wherever it still points at `from` without a duration: the project, the saved state,
+ * undo and redo (as store/beats.ts setGridEverywhere puts a grid found). What the file is, not an editing step:
+ * states that were one object stay one object, so a saved project stays saved, an edit made meanwhile stays,
+ * and another project loaded meanwhile is not touched.
+ */
+function fixEverywhere(id: string, from: string, fix: Partial<MediaAsset>): void {
+  const done = new Map<Project, Project>();
+  const patch = (p: Project): Project => {
+    let out = done.get(p);
+    if (!out) {
+      out = produce(p, (d) => {
+        const m = d.media.find((x) => x.id === id);
+        if (m && m.path === from && !(m.duration > 0)) Object.assign(m, fix);
+      });
+      done.set(p, out);
+    }
+    return out;
+  };
+  useEditor.setState((s) => ({
+    project: patch(s.project),
+    savedProject: patch(s.savedProject),
+    past: s.past.map(patch),
+    future: s.future.map(patch),
+    txBase: s.txBase ? patch(s.txBase) : null,
+  }));
+}
+
+/**
+ * Kadro 0.4.1 imported a Matroska/WebM file written live with duration 0: its sound played its first moment over
+ * and over and its clip had no end. Run once a project is loaded (openProjectFile, restoreAutosave), so the
+ * project shows at once: each such media is pointed at its file's indexed copy when that is ready, with its real
+ * duration and size and the file it was made from (original); a file that has a duration by now only gets its
+ * duration and size. Nothing else changes: clips keep their place, length and source range. A file not found
+ * stays as it is (the Media panel shows it missing; Locate file… repairs it). A project without such media is
+ * not touched at all.
+ */
+export async function repairLiveMedia(loaded: Project): Promise<void> {
+  const old = loaded.media.filter((m) => m.path && m.kind !== 'image' && !(m.duration > 0) && MATROSKA_FILE.test(m.path));
+  await Promise.all(
+    old.map((m) =>
+      probeSlot(async () => {
+        try {
+          if (!(await api.exists(m.path))) return;
+          const f = await fileToEdit(m.path);
+          if (!(f.info.duration > 0)) return;
+          fixEverywhere(m.id, m.path, f.original ? { path: f.path, duration: f.info.duration, size: f.info.size, original: f.original } : { duration: f.info.duration, size: f.info.size });
+          // The media is analysed as the file it now edits (what was made of the recording goes).
+          const now = useEditor.getState().project.media.find((x) => x.id === m.id);
+          if (now && now.path === f.path && now.duration === f.info.duration) void analyzeMedia(now, f.info);
+        } catch {
+          // Unreadable now: left as it was (the analysis on load says what is wrong with it).
+        }
+      }),
+    ),
+  );
 }
 
 export function assetFromProbe(info: MediaProbe, path: string): MediaAsset {
@@ -337,16 +476,25 @@ export async function importFiles(allPaths: string[], shownAs?: string): Promise
     const existing = useEditor.getState().project.media.find((m) => samePath(m.path, path));
     if (existing) {
       result.push(existing);
+      // A file found missing is looked at again: it is back (moved back, its copy made again).
+      if (useEditor.getState().runtime[existing.id]?.status === 'missing') void analyzeMedia(existing);
       continue;
     }
     try {
-      const info = await api.probe(path);
-      const asset = assetFromProbe(info, path);
+      const f = await fileToEdit(path);
+      // A live recording imported again, or twice at once: the media that already edits its copy.
+      const again = f.original ? useEditor.getState().project.media.find((m) => samePath(m.path, f.path)) : undefined;
+      if (again) {
+        result.push(again);
+        if (useEditor.getState().runtime[again.id]?.status === 'missing') void analyzeMedia(again);
+        continue;
+      }
+      const asset = assetFromFile(f);
       edit((d) => {
         d.media.push(asset);
       });
       result.push(asset);
-      void analyzeMedia(asset, info);
+      void analyzeMedia(asset, f.info);
     } catch (e) {
       const name = shownAs || (path.split(/[\\/]/).pop() ?? path);
       toast(t('toast.importFailed', { name, err: readFailReason(e, `could not import ${name}`) }), 'error');
@@ -387,15 +535,16 @@ export async function relinkMedia(mediaId: string): Promise<void> {
   const paths = await api.openMediaDialog();
   if (paths.length === 0) return;
   try {
-    const info = await api.probe(paths[0]);
-    const updated: MediaAsset = { ...assetFromProbe(info, paths[0]), id: mediaId };
+    const f = await fileToEdit(paths[0]);
+    const updated: MediaAsset = { ...assetFromFile(f), id: mediaId };
     const old = useEditor.getState().project.media.find((x) => x.id === mediaId);
     // Beats set for a file (found, halved, shifted) fit only that file, and so do the record of where a
     // smooth slow-motion copy's frames come from and a library song's credit: the same recording found
     // again keeps them, another file starts afresh. The user's removal of the beat and a template slot are
     // about the media, whatever file it points at: the removal stays until "Find the beat" (or undo), and
     // the slot keeps its number and name, so it can still be filled again.
-    if (old && sameFile(old, updated)) {
+    // A recording 0.4.1 kept with duration 0 is found again by the picked file's own size and that 0.
+    if (old && (sameFile(old, updated) || sameFile(old, f.picked))) {
       if (old.beats) updated.beats = old.beats;
       if (old.smoothOf) updated.smoothOf = old.smoothOf;
       if (old.credit) updated.credit = old.credit;
@@ -411,7 +560,7 @@ export async function relinkMedia(mediaId: string): Promise<void> {
     });
     if (old?.beats && !updated.beats) toast(otherFileText(useEditor.getState().project, updated));
     // The analysis drops what was made from the old file unless the same bytes were found again.
-    await analyzeMedia(updated, info);
+    await analyzeMedia(updated, f.info);
   } catch (e) {
     toast(t('toast.importFailed', { name: paths[0], err: readFailReason(e, `could not import ${paths[0]}`) }), 'error');
   }
@@ -463,7 +612,7 @@ export function startProxyProgressListener(): () => void {
     const s = useEditor.getState();
     for (const m of s.project.media) {
       const rt = s.runtime[m.id];
-      if (samePath(m.path, path) && (rt?.status === 'proxying' || rt?.optimizing)) setRuntime(m.id, { progress });
+      if (samePath(m.path, path) && (rt?.status === 'proxying' || rt?.optimizing)) setRuntime(m.id, progress < 0 ? { queued: true } : rt?.queued ? { progress, queued: false } : { progress });
     }
   });
   return () => {

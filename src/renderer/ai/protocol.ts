@@ -7,9 +7,18 @@ export interface AsrChunk {
   end: number;
 }
 
+/** The sound Whisper is given: mono samples at 16 kHz (main/media.ts readPcm). */
+export const ASR_SAMPLE_RATE = 16000;
+/**
+ * How the worker has transformers.js read a long sound (its chunk_length_s and stride_length_s): windows of
+ * 30 s, each sharing 2 × 5 s with the next. ai/captions.ts finds the seams of these windows.
+ */
+export const ASR_CHUNK_SECONDS = 30;
+export const ASR_STRIDE_SECONDS = 5;
+
 export type AiRequest =
   | { id: number; type: 'init'; ortBase: string }
-  | { id: number; type: 'asr'; audio: Float32Array; model: string; language: string | null }
+  | { id: number; type: 'asr'; audio: Float32Array; model: string; language: string }
   | { id: number; type: 'matte'; rgba: Uint8Array; width: number; height: number; model: string };
 
 export type AiResponse =
@@ -41,12 +50,28 @@ export const ASR_MODELS = [
 
 export const MATTE_MODEL = { id: 'Xenova/modnet', size: 25 };
 
-export const ASR_LANGUAGES = [
-  { id: null, key: 'ai.lang.auto' },
-  { id: 'russian', key: 'ai.lang.ru' },
-  { id: 'english', key: 'ai.lang.en' },
-  { id: 'ukrainian', key: 'ai.lang.uk' },
-  { id: 'german', key: 'ai.lang.de' },
-  { id: 'french', key: 'ai.lang.fr' },
-  { id: 'spanish', key: 'ai.lang.es' },
-] as const;
+/**
+ * Every language the bundled Whisper (transformers.js 4.3.1, its WHISPER_LANGUAGES) can be told to
+ * transcribe, in its order: [ISO 639 code, the name the worker passes as `language`]. Whisper itself
+ * detects nothing here: a missing language is decoded as English, so a run always names one.
+ */
+export const WHISPER_LANGUAGES: readonly (readonly [code: string, name: string])[] = [
+  ['en', 'english'], ['zh', 'chinese'], ['de', 'german'], ['es', 'spanish'], ['ru', 'russian'], ['ko', 'korean'],
+  ['fr', 'french'], ['ja', 'japanese'], ['pt', 'portuguese'], ['tr', 'turkish'], ['pl', 'polish'], ['ca', 'catalan'],
+  ['nl', 'dutch'], ['ar', 'arabic'], ['sv', 'swedish'], ['it', 'italian'], ['id', 'indonesian'], ['hi', 'hindi'],
+  ['fi', 'finnish'], ['vi', 'vietnamese'], ['he', 'hebrew'], ['uk', 'ukrainian'], ['el', 'greek'], ['ms', 'malay'],
+  ['cs', 'czech'], ['ro', 'romanian'], ['da', 'danish'], ['hu', 'hungarian'], ['ta', 'tamil'], ['no', 'norwegian'],
+  ['th', 'thai'], ['ur', 'urdu'], ['hr', 'croatian'], ['bg', 'bulgarian'], ['lt', 'lithuanian'], ['la', 'latin'],
+  ['mi', 'maori'], ['ml', 'malayalam'], ['cy', 'welsh'], ['sk', 'slovak'], ['te', 'telugu'], ['fa', 'persian'],
+  ['lv', 'latvian'], ['bn', 'bengali'], ['sr', 'serbian'], ['az', 'azerbaijani'], ['sl', 'slovenian'],
+  ['kn', 'kannada'], ['et', 'estonian'], ['mk', 'macedonian'], ['br', 'breton'], ['eu', 'basque'],
+  ['is', 'icelandic'], ['hy', 'armenian'], ['ne', 'nepali'], ['mn', 'mongolian'], ['bs', 'bosnian'],
+  ['kk', 'kazakh'], ['sq', 'albanian'], ['sw', 'swahili'], ['gl', 'galician'], ['mr', 'marathi'], ['pa', 'punjabi'],
+  ['si', 'sinhala'], ['km', 'khmer'], ['sn', 'shona'], ['yo', 'yoruba'], ['so', 'somali'], ['af', 'afrikaans'],
+  ['oc', 'occitan'], ['ka', 'georgian'], ['be', 'belarusian'], ['tg', 'tajik'], ['sd', 'sindhi'], ['gu', 'gujarati'],
+  ['am', 'amharic'], ['yi', 'yiddish'], ['lo', 'lao'], ['uz', 'uzbek'], ['fo', 'faroese'], ['ht', 'haitian creole'],
+  ['ps', 'pashto'], ['tk', 'turkmen'], ['nn', 'nynorsk'], ['mt', 'maltese'], ['sa', 'sanskrit'],
+  ['lb', 'luxembourgish'], ['my', 'myanmar'], ['bo', 'tibetan'], ['tl', 'tagalog'], ['mg', 'malagasy'],
+  ['as', 'assamese'], ['tt', 'tatar'], ['haw', 'hawaiian'], ['ln', 'lingala'], ['ha', 'hausa'], ['ba', 'bashkir'],
+  ['jw', 'javanese'], ['su', 'sundanese'],
+];

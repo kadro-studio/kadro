@@ -232,6 +232,14 @@ export function toast(text: string, kind: Toast['kind'] = 'info'): void {
   setTimeout(() => useEditor.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })), kind === 'error' ? 7000 : 3500);
 }
 
+/** A toast that stays as long as toast() keeps one and, beyond that, until `until` settles (a wait of unknown length). */
+export function toastUntil(text: string, until: Promise<unknown>, kind: Toast['kind'] = 'info'): void {
+  const id = toastSeq++;
+  useEditor.setState((s) => ({ toasts: [...s.toasts, { id, text, kind }] }));
+  const shown = new Promise((r) => setTimeout(r, kind === 'error' ? 7000 : 3500));
+  void Promise.allSettled([shown, until]).then(() => useEditor.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })));
+}
+
 export function select(ids: string[]): void {
   useEditor.setState({ selection: ids });
 }

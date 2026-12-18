@@ -6,7 +6,6 @@
 // where data = { project, luts }: the project carries its mod definitions, and
 // the .cube text of every LUT it uses, since paths mean nothing on another computer.
 import { create } from 'zustand';
-import type { MediaProbe } from '../../shared/api';
 import { APP_NAME } from '../../shared/brand';
 import { api } from '../api';
 import { trimEndTo, trimStartTo } from '../core/edit';
@@ -19,7 +18,7 @@ import { confirmDiscard, openDialog } from './actions';
 import { edit, loadProject, toast, useEditor } from './editor';
 import { registerProjectFx, withEmbeddedFx } from './fxProject';
 import { reloadLuts } from './luts';
-import { analyzeMedia, assetFromProbe, errText } from './media';
+import { analyzeMedia, assetFromFile, errText, fileToEdit, type FileToEdit } from './media';
 import { readFailReason } from './readFail';
 import { confirmAction } from './prompt';
 
@@ -174,8 +173,8 @@ export function parseTemplateData(raw: unknown): TemplateData {
   const slotted = media
     .filter((m) => m && typeof m.id === 'string')
     // An empty slot has no music of its own yet, so no beats either (nor a removed beat), and it is no
-    // smooth slow-motion copy: the user's footage goes there.
-    .map((m, i) => ({ ...m, path: '', size: 0, credit: undefined, beats: undefined, beatsOff: undefined, smoothOf: undefined, hasAudio: false, slot: { index: Number(m.slot?.index) || i + 1 } }));
+    // smooth slow-motion copy nor the indexed copy of a recording: the user's footage goes there.
+    .map((m, i) => ({ ...m, path: '', size: 0, credit: undefined, beats: undefined, beatsOff: undefined, smoothOf: undefined, original: undefined, hasAudio: false, slot: { index: Number(m.slot?.index) || i + 1 } }));
   const project = normalizeProject({ ...d.project, media: slotted });
   // A slot holds ordinary footage, never a smooth copy with extra frames.
   for (const tr of project.tracks) for (const c of tr.clips) delete c.smoothFactor;
@@ -345,16 +344,16 @@ function keepWithin(c: Clip, end: number, tol: number): boolean {
 export async function fillSlot(slotId: string, path: string): Promise<boolean> {
   const slot = useEditor.getState().project.media.find((m) => m.id === slotId);
   if (!slot?.slot) return false;
-  let info: MediaProbe;
+  let f: FileToEdit;
   try {
-    info = await api.probe(path);
+    f = await fileToEdit(path);
   } catch (e) {
     // Why in a few words; ffprobe's lines to the console (AP-beat#3, round 2e).
     const name = path.split(/[\\/]/).pop() ?? path;
     toast(t('toast.importFailed', { name, err: readFailReason(e, `could not import ${name}`) }), 'error');
     return false;
   }
-  const asset: MediaAsset = { ...assetFromProbe(info, path), id: slotId, slot: slot.slot };
+  const asset: MediaAsset = { ...assetFromFile(f), id: slotId, slot: slot.slot };
   if (slot.kind !== 'audio' && !asset.hasVideo && asset.kind !== 'image') {
     toast(t('tpl.needPicture', { name: slot.name }), 'error');
     return false;
@@ -389,7 +388,7 @@ export async function fillSlot(slotId: string, path: string): Promise<boolean> {
     }
     for (const c of clips) c.name = asset.name;
   });
-  void analyzeMedia(asset, info);
+  void analyzeMedia(asset, f.info);
   return true;
 }
 

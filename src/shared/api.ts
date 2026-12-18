@@ -72,6 +72,8 @@ export interface DecoderSpec {
    * Missing: a .webm is read as VP9 (as all transparent sources were before), the rest natively.
    */
   codec?: string;
+  /** Settings → Performance: threads and priority of the decoder (absent = as before). */
+  load?: LoadSpec;
 }
 
 /** Bytes per decoded frame for a decoder format. */
@@ -177,6 +179,8 @@ export interface MatteSpec {
   matteHeight: number;
   withAudio: boolean;
   outPath: string;
+  /** Settings → Performance: only its priority is used (the copy's bytes stay as before). */
+  load?: LoadSpec;
 }
 
 export type ExportFormat = 'mp4' | 'mp4-hevc' | 'webm' | 'mov-prores' | 'gif' | 'mp3' | 'wav';
@@ -184,6 +188,26 @@ export type ExportQuality = 'high' | 'medium' | 'low';
 /** 'auto' picks a GPU encoder when one works, otherwise the CPU (x264/x265). */
 export type EncoderChoice = 'auto' | 'cpu' | 'nvenc' | 'qsv' | 'amf';
 export type HwEncoder = Exclude<EncoderChoice, 'auto' | 'cpu'>;
+/** Process priority of an ffmpeg job; 'normal' or absent changes nothing. */
+export type LoadPriority = 'normal' | 'below' | 'low';
+/** How hard one ffmpeg job may push the computer (Settings → Performance). Absent fields = today's behaviour. */
+export interface LoadSpec {
+  /** Threads for the encoder, the decoders and the filter graphs: absent (or anything but an integer 2..64) = no argument. */
+  threads?: number;
+  /** Absent or 'normal' = no call. Never raised above normal. */
+  priority?: LoadPriority;
+  /** One step faster (+1) or slower (-1) along a CPU encoder's preset list; absent or 0 = as the quality says. */
+  presetShift?: -1 | 0 | 1;
+}
+/** What the main process applies itself (perf:set): background job limits and keeping the computer awake. */
+export interface PerfSettings {
+  /** Proxies and tool copies running at once; 0 = no limit. */
+  maxJobs: number;
+  /** New background jobs wait while an export runs. */
+  holdJobs: boolean;
+  /** The computer does not go to sleep while an export runs (the screen may still turn off). */
+  keepAwake: boolean;
+}
 
 /** Shape of a fade, as in Vegas: how fast it starts and ends. */
 export type FadeCurve = 'fast' | 'linear' | 'slow' | 'smooth' | 'sharp';
@@ -288,6 +312,8 @@ export interface ExportSpec {
    * still lays out its sound, before there is a job id to cancel.
    */
   cancelKey?: string;
+  /** Settings → Performance: threads, priority and preset step of the encoder and its sound layout (absent = as before). */
+  load?: LoadSpec;
 }
 
 /** Where export time went (milliseconds, summed over all frames). */
@@ -320,6 +346,8 @@ export interface AppInfo {
   firstRun: boolean;
   /** The store that installed this copy and updates it, or null for the GitHub releases. */
   store: 'steam' | null;
+  /** Logical processors (os.availableParallelism()). */
+  cpuThreads: number;
 }
 
 export interface FileFilter {
@@ -541,6 +569,11 @@ export interface VrApi {
   exists(path: string): Promise<boolean>;
 
   probe(path: string): Promise<MediaProbe>;
+  /**
+   * The file to edit instead of `path`, given its probe: the indexed copy of a Matroska/WebM file written live
+   * (no duration, no index; main/media.ts indexedMedia), else `path` itself, also when the copy is not made.
+   */
+  indexed(path: string, info: MediaProbe): Promise<string>;
   thumbnail(path: string, kind: MediaKind, duration: number): Promise<string | null>;
   filmstrip(path: string, width: number, height: number, duration: number): Promise<FilmstripInfo | null>;
   waveform(path: string): Promise<Uint8Array | null>;
@@ -559,19 +592,19 @@ export interface VrApi {
    * Reversed copy of [start, start + duration) of the source (cached). A range running past the end of
    * the file is cut there, so the copy can be shorter than asked for.
    */
-  reverseRange(path: string, start: number, duration: number, withAudio: boolean): Promise<string>;
+  reverseRange(path: string, start: number, duration: number, withAudio: boolean, load?: LoadSpec): Promise<string>;
   /** Stabilised copy of a source range (cached); progress is reported under `taskId`, cancelTask stops it. */
-  stabilize(path: string, start: number, duration: number, opts: StabilizeOptions, taskId: string): Promise<string>;
+  stabilize(path: string, start: number, duration: number, opts: StabilizeOptions, taskId: string, load?: LoadSpec): Promise<string>;
   /**
    * Copy of a file with denoised audio (cached), the sound where it was in the file; progress is reported
    * under `taskId`, cancelTask stops it.
    */
-  denoise(path: string, opts: DenoiseOptions, taskId: string): Promise<string>;
+  denoise(path: string, opts: DenoiseOptions, taskId: string, load?: LoadSpec): Promise<string>;
   /**
    * Silent slow-motion copy of a source range with `factor` (2, 4 or 8) times as many frames, the new ones
    * made up from their neighbours ('flow': by following the motion, 'blend': by cross-fading). Cached.
    */
-  slowMotion(path: string, start: number, duration: number, factor: number, mode: 'flow' | 'blend', taskId: string): Promise<string>;
+  slowMotion(path: string, start: number, duration: number, factor: number, mode: 'flow' | 'blend', taskId: string, load?: LoadSpec): Promise<string>;
   /**
    * Stops the media task running under `taskId` (stabilisation, smooth slow motion, noise reduction): it
    * then fails and leaves no file.
@@ -598,11 +631,14 @@ export interface VrApi {
    * Editing proxy of a file the preview cannot play (cached): H.264/AAC, AAC for sound, a VP9 WebM with
    * its alpha for a video with alpha. A second request while one is made joins it (one transcode).
    */
-  proxy(path: string, kind: MediaKind, duration: number): Promise<string>;
+  proxy(path: string, kind: MediaKind, duration: number, load?: LoadSpec): Promise<string>;
+  /** Progress -1: the proxy waits for its turn (Performance: job limit or hold during export). */
   onProxyProgress(cb: (path: string, progress: number) => void): () => void;
 
   /** Hardware encoders that actually work on this machine (probed once). */
   hwEncoders(): Promise<HwEncoder[]>;
+  /** Background job limits and keeping the computer awake during exports (Settings → Performance). */
+  perfSet(settings: PerfSettings): Promise<void>;
   exportStart(spec: ExportSpec): Promise<string>;
   exportFrame(jobId: string, rgba: Uint8Array): Promise<void>;
   exportFinish(jobId: string): Promise<ExportResult>;
@@ -699,6 +735,8 @@ export interface VrApi {
   closeNow(): void;
   showItemInFolder(path: string): void;
   appInfo(): Promise<AppInfo>;
+  /** The system's preferred languages, most preferred first (BCP 47 tags such as 'uk-UA'); [] when unknown. */
+  systemLanguages(): Promise<string[]>;
   storageInfo(): Promise<StorageInfo>;
   clearStorage(kind: StorageKind): Promise<void>;
   /** Project file the app was started with (once), e.g. from Explorer. */

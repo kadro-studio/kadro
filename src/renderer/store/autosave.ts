@@ -3,7 +3,7 @@ import { api } from '../api';
 import { normalizeProject } from '../core/project';
 import type { AutosaveData } from '../../shared/api';
 import { isDirty, loadProject, useEditor } from './editor';
-import { analyzeMedia } from './media';
+import { analyzeMedia, repairLiveMedia } from './media';
 import { usePrefs } from './prefs';
 import { registerProjectFx, withEmbeddedFx } from './fxProject';
 
@@ -54,4 +54,6 @@ export function restoreAutosave(data: AutosaveData): void {
   // Recovered work is unsaved until the user saves it.
   useEditor.setState({ savedProject: { ...project } });
   for (const m of project.media) void analyzeMedia(m);
+  // Live recordings 0.4.1 kept without a duration get it once their copies are ready (still unsaved work).
+  void repairLiveMedia(project);
 }

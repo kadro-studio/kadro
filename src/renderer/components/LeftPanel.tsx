@@ -238,7 +238,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
       }}
       onDoubleClick={() => status !== 'missing' && addMediaClip(m.id)}
       onContextMenu={menu}
-      title={`${m.name}\n${m.width ? `${m.width}×${m.height} · ` : ''}${formatBytes(m.size, t)}\n${m.path}`}
+      title={`${m.name}\n${m.width ? `${m.width}×${m.height} · ` : ''}${formatBytes(m.size, t)}\n${m.original || m.path}`}
     >
       <div className={`media-thumb ${m.kind === 'audio' ? 'audio' : ''}`} style={thumbStyle}>
         {!rt?.thumb && <Icon name={icon} size={28} />}
@@ -249,7 +249,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
         {rt?.proxyPath && !rt.proxyRequired && <span title={t('media.proxyBadge')}>· P</span>}
       </div>
       {rt?.optimizing && (
-        <div className="media-optimizing" title={t('media.optimizing', { p: Math.round(rt.progress * 100) })}>
+        <div className="media-optimizing" title={rt.queued ? t('media.queued') : t('media.optimizing', { p: Math.round(rt.progress * 100) })}>
           <div style={{ width: `${rt.progress * 100}%` }} />
         </div>
       )}
@@ -275,7 +275,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
       {status === 'proxying' && (
         <div className="media-status">
           <div style={{ width: '80%' }}>
-            {t('media.proxying', { p: Math.round((rt?.progress ?? 0) * 100) })}
+            {rt?.queued ? t('media.queued') : t('media.proxying', { p: Math.round((rt?.progress ?? 0) * 100) })}
             <div className="progress" style={{ marginTop: 4 }}>
               <div style={{ width: `${(rt?.progress ?? 0) * 100}%` }} />
             </div>
@@ -362,7 +362,7 @@ function MyTextStyles() {
               onDragStart={(e) => e.dataTransfer.setData(DND.text, `my:${p.id}`)}
               onClick={() => addTextFromPreset(p.id)}
               onContextMenu={(e) => presetMenu(e, 'text', p.id)}
-              title={t('presets.cardHint')}
+              title={t('presets.styleCardHint')}
             >
               <div className="preset-visual photo-dim" style={{ backgroundImage: `url(${sampleUrl('spa')})` }}>
                 <span style={textPreviewStyle({ ...p.style, content: p.style.content, fontSize: p.style.fontSize * k, strokeWidth: p.style.strokeWidth * k, shadowBlur: p.style.shadowBlur * k, letterSpacing: p.style.letterSpacing * k })}>

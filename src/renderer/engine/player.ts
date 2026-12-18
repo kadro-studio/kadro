@@ -635,7 +635,10 @@ class Player implements SourceProvider {
           const gain = clipGain(c, track, local, solo);
           if (w) w.gain = gain;
           else {
-            const st = Math.min(Math.max(0, sourceTimeAt(c, local)), Math.max(0, m.duration - 0.5 / fps));
+            // Held before the file's end only when its length is known, as core/scene.ts does for pictures: a file
+            // of unknown length (duration 0) would be sent back to its start over and over while it plays.
+            const raw = Math.max(0, sourceTimeAt(c, local));
+            const st = m.duration > 0 ? Math.min(raw, Math.max(0, m.duration - 0.5 / fps)) : raw;
             wanted.set(c.id, { clip: c, m, sourceTime: st, active: true, gain, local });
           }
         } else if (playing && !wanted.has(c.id) && c.start > t && c.start - t < PRELOAD_AHEAD) {
@@ -677,6 +680,14 @@ class Player implements SourceProvider {
   /** Brings a playing element to what the timeline wants of it: rate, position, playing or paused, and gain. */
   private steer(entry: MediaEl, w: Want, playing: boolean, fps: number): void {
     const el = entry.el;
+    // A file of unknown length (duration 0: a live recording kept as it is) ends where it ends: once its element
+    // has played to that end, a timeline still past it leaves it there, silent. play() would start an ended
+    // element again from its beginning, and the take's first moments would play over the rest of its clip.
+    if (w.active && !(w.m.duration > 0) && el.ended && w.sourceTime >= el.currentTime - (playing ? 0.3 : 0.5 / fps)) {
+      if (!el.paused) el.pause();
+      this.setGain(entry, 0);
+      return;
+    }
     if (w.active) {
       const curved = hasCurve(w.clip);
       let rate = Math.min(16, Math.max(0.0625, curved ? speedAt(w.clip, w.local) : w.clip.speed));

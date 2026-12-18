@@ -33,6 +33,8 @@ export function Preview() {
   const width = useEditor((s) => s.project.settings.width);
   const height = useEditor((s) => s.project.settings.height);
   const hasClips = useEditor((s) => s.project.tracks.some((tr) => tr.clips.length > 0));
+  // Files imported but none on the timeline yet: the next step, not the import hint (beginner-ux P13).
+  const hasMedia = useEditor((s) => s.project.media.length > 0);
   const showScopes = usePrefs((p) => p.showScopes);
 
   useEffect(() => {
@@ -97,8 +99,8 @@ export function Preview() {
             <div className="preview-empty">
               <div>
                 <img className="empty-logo" src="./logo.png" alt="" draggable={false} />
-                <h3>{t('preview.emptyTitle')}</h3>
-                <div>{t('preview.emptyHint', { key: shortcutLabel('import') || '—' })}</div>
+                <h3>{hasMedia ? t('preview.nextTitle') : t('preview.emptyTitle')}</h3>
+                <div>{hasMedia ? t('preview.nextHint') : t('preview.emptyHint', { key: shortcutLabel('import') || '—' })}</div>
                 <button className="btn empty-template" onClick={() => openDialog('templates')}>
                   <Icon name="layers" size={15} />
                   {t('tpl.start')}

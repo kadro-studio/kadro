@@ -1,11 +1,12 @@
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { autoSubtitles, freezeCutout, removeBackground, type CancelFlag } from '../ai/tasks';
-import { ASR_LANGUAGES, ASR_MODELS, MATTE_MODEL, type AiProgress } from '../ai/protocol';
+import { asrLanguageOptions, deviceAsrLanguage, loadSystemLanguages, systemLanguages } from '../ai/languages';
+import { ASR_MODELS, MATTE_MODEL, type AiProgress } from '../ai/protocol';
 import { oneGroup } from '../core/links';
 import { findClip, mediaMap } from '../core/project';
 import { clipHasAudio } from '../core/scene';
 import type { Clip, Project } from '../core/types';
-import { useT, type I18nKey } from '../i18n';
+import { useLang, useT, type I18nKey } from '../i18n';
 import { toast, useEditor } from '../store/editor';
 import { errText } from '../store/media';
 import { Icon } from '../ui/Icon';
@@ -56,12 +57,32 @@ export function SubtitlesDialog({ onClose }: { onClose: () => void }) {
     return selectedOne(s.project, s.selection, s.linking, (c) => clipHasAudio(c, media));
   });
   const [model, setModel] = useState<string>(ASR_MODELS[1].id);
-  const [lang, setLang] = useState<string>('russian');
+  // The device's language (the system's list arrives once the dialog is open): the language of every run
+  // until the user picks another one in this dialog.
+  const [device, setDevice] = useState<string>(() => deviceAsrLanguage(systemLanguages()));
+  const [language, setLanguage] = useState<string>(device);
+  const picked = useRef(false);
   const [scope, setScope] = useState<'clip' | 'project'>(selected ? 'clip' : 'project');
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<AiProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const size = ASR_MODELS.find((m) => m.id === model)?.size ?? 0;
+  // 99 names from ICU, sorted: once per device and interface language, not on every progress update of a run.
+  const lang = useLang((s) => s.lang);
+  const languages = useMemo(() => asrLanguageOptions([device]), [device, lang]);
+
+  useEffect(() => {
+    let open = true;
+    void loadSystemLanguages().then((tags) => {
+      if (!open) return;
+      const d = deviceAsrLanguage(tags);
+      setDevice(d);
+      if (!picked.current) setLanguage(d);
+    });
+    return () => {
+      open = false;
+    };
+  }, []);
 
   const start = async () => {
     setRunning(true);
@@ -69,7 +90,7 @@ export function SubtitlesDialog({ onClose }: { onClose: () => void }) {
     setProgress({ stage: 'run', progress: 0 });
     try {
       const n = await autoSubtitles(
-        { model, language: lang === 'auto' ? null : lang, clipId: scope === 'clip' && selected ? selected.id : null },
+        { model, language, clipId: scope === 'clip' && selected ? selected.id : null },
         setProgress,
       );
       toast(t('ai.subsDone', { n }), 'success');
@@ -111,12 +132,30 @@ export function SubtitlesDialog({ onClose }: { onClose: () => void }) {
       <div className="grid-2">
         <div className="field">
           <label className="field-label">{t('ai.language')}</label>
-          <select className="select" value={lang} disabled={running} onChange={(e) => setLang(e.target.value)}>
-            {ASR_LANGUAGES.map((l) => (
-              <option key={l.id ?? 'auto'} value={l.id ?? 'auto'}>
-                {t(l.key as I18nKey)}
-              </option>
-            ))}
+          <select
+            className="select"
+            aria-label={t('ai.language')}
+            value={language}
+            disabled={running}
+            onChange={(e) => {
+              picked.current = true;
+              setLanguage(e.target.value);
+            }}
+          >
+            <optgroup label={t('ai.langCommon')}>
+              {languages.common.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label={t('ai.langOther')}>
+              {languages.other.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.label}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </div>
         <div className="field">

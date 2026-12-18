@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import type { HwEncoder } from '../shared/api';
+import type { HwEncoder, LoadPriority } from '../shared/api';
+import { applyPriority } from './load';
 
 /** Binaries inside app.asar cannot be executed; electron-builder unpacks them next to it. */
 function unpacked(p: string): string {
@@ -58,6 +59,8 @@ export interface RunOptions {
    * Already aborted: rejects with 'Cancelled' and starts nothing.
    */
   signal?: AbortSignal;
+  /** Lowered right after the start (Settings → Performance); absent or 'normal' = no call. */
+  priority?: LoadPriority;
 }
 
 /** Runs a process to completion and collects its output. */
@@ -70,6 +73,7 @@ export function run(bin: string, args: string[], opts: RunOptions = {}): Promise
     let child: ChildProcess;
     try {
       child = spawn(bin, args, { windowsHide: true, cwd: opts.cwd });
+      applyPriority(child, opts.priority);
     } catch (e) {
       reject(e);
       return;

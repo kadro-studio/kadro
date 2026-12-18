@@ -3265,6 +3265,13 @@ body:has(.modal-backdrop) .toast {
   cursor: pointer;
   text-decoration: underline;
 }
+/* Settings → Performance: the "Advanced" fold-out, its chevron beside the words, at the left of the column. */
+.perf-advanced {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+}
 
 /* ------------------------------------------------------------------ workshop */
 .ws-top {

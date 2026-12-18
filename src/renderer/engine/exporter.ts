@@ -18,6 +18,7 @@ import {
   type ExportQuality,
   type ExportResult,
   type ExportStats,
+  type LoadSpec,
 } from '../../shared/api';
 import { clipEnd, emptySlot, mediaMap, projectDuration } from '../core/project';
 import { ffmpegWords, PROBLEM_TEXT, problemOf, WORKER_STOPPED, WRITE_PROBLEM_TEXT, writeProblemOf, type ReadProblem, type WriteProblem } from '../core/readProblem';
@@ -30,6 +31,11 @@ import { canReadYuv, Compositor, type ReadbackFormat, type ReadbackHandle, type 
 import { buildItems, type SourceProvider } from './items';
 import { loadLut } from './lut';
 import { hasMotionBlur, motionSamples } from './motion';
+import { currentLoad, exportPace } from '../store/perf';
+
+/** How often a paused export looks whether it may go on (or was cancelled). */
+const PAUSE_POLL_MS = 50;
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface ExportSettings {
   outPath: string;
@@ -54,10 +60,14 @@ export interface ExportProgress {
   total: number;
   fps: number;
   etaSeconds: number;
+  /** The loop waits for Resume (CancelToken.paused). */
+  paused?: boolean;
 }
 
 export interface CancelToken {
   cancelled: boolean;
+  /** Set by the export window's Pause; the frame loop waits while it is true. */
+  paused?: boolean;
 }
 
 /**
@@ -428,6 +438,7 @@ class ExportProvider implements SourceProvider {
     private readonly runtime: Record<string, MediaRuntime>,
     private readonly fps: number,
     private readonly scale: number,
+    private readonly load?: LoadSpec,
   ) {
     for (const tr of project.tracks) for (const c of tr.clips) this.tracks.set(c.id, tr);
   }
@@ -505,6 +516,7 @@ class ExportProvider implements SourceProvider {
       duration: clip.duration + extra - skip,
       format: m.hasAlpha ? 'yuva420p' : 'yuv420p',
       ...(codec ? { codec } : {}),
+      ...(this.load ? { load: this.load } : {}),
     });
     if (this.disposed) {
       void mediaWorker.decoderClose(id).catch(() => undefined);
@@ -714,9 +726,12 @@ export async function runExport(
   const soundFiles = settings.format === 'gif' ? [] : audio;
   const fps = settings.fps;
   const total = Math.max(1, Math.round(duration * fps));
+  const load = currentLoad('export');
+  const pace = exportPace();
   // The status leaves "Listening to the music…" while the encoder starts.
   if (waited) onProgress({ phase: 'render', frame: 0, total, fps: 0, etaSeconds: 0 });
   const exportStarted = performance.now();
+  let pausedMs = 0;
   const stats: ExportStats = { frames: total, seconds: 0, decode: 0, render: 0, readback: 0, send: 0, finish: 0 };
   const readFormat: ReadbackFormat =
     settings.format !== 'gif' && settings.format !== 'mov-prores' && canReadYuv(settings.width, settings.height) ? 'yuv420p' : 'rgba';
@@ -767,6 +782,7 @@ export async function runExport(
       pixelFormat: readFormat,
       encoder: settings.encoder ?? 'auto',
       cancelKey,
+      ...(load ? { load } : {}),
     }).catch((e: unknown) => {
       throw encoderError(e);
     });
@@ -777,12 +793,12 @@ export async function runExport(
       const canvas = document.createElement('canvas');
       comp = new Compositor(canvas);
       comp.resize(settings.width, settings.height);
-      provider = new ExportProvider(project, media, s.runtime, fps, scale);
+      provider = new ExportProvider(project, media, s.runtime, fps, scale, load);
       await watch.race(provider.preloadImages());
       const luts = new Set(project.tracks.flatMap((tr) => tr.clips.flatMap((c) => (c.lut ? [c.lut.path] : []))));
       await watch.race(Promise.all([...luts].map(loadLut)));
       const blur = hasMotionBlur(project);
-      const started = performance.now();
+      let started = performance.now();
       // Readbacks in flight, oldest first. Each is read two frames after it was
       // queued, with its fence queried in between (see Compositor.touchReadback).
       const queue: ReadbackHandle[] = [];
@@ -794,6 +810,25 @@ export async function runExport(
       };
       for (let k = 0; k < total; k++) {
         if (token.cancelled) throw new Error('cancelled');
+        // Paused from the export window: the decoders and the encoder wait on their pipes meanwhile, and the
+        // time paused counts neither in the rate nor in the export's time.
+        if (token.paused) {
+          const from = performance.now();
+          const rate = k / Math.max(0.001, (from - started) / 1000);
+          const at = { phase: 'render' as const, frame: k, total, fps: rate, etaSeconds: rate > 0 ? (total - k) / rate : 0 };
+          onProgress({ ...at, paused: true });
+          while (token.paused && !token.cancelled) await sleepMs(PAUSE_POLL_MS);
+          if (token.cancelled) throw new Error('cancelled');
+          const ms = performance.now() - from;
+          started += ms;
+          pausedMs += ms;
+          onProgress(at);
+        }
+        // Settings → Performance: at most `pace` frames a second (the same frames, so the same file).
+        if (pace > 0) {
+          const wait = started + (k * 1000) / pace - performance.now();
+          if (wait > 0) await watch.race(sleepMs(wait));
+        }
         const t = frameTime(rangeStart, k, fps);
         // Drawn at the export's rate: a hit on the beat starts in full on the first of
         // these frames at or after its project frame (see beatState).
@@ -831,7 +866,7 @@ export async function runExport(
       }),
     );
     stats.finish = performance.now() - mark;
-    stats.seconds = (performance.now() - exportStarted) / 1000;
+    stats.seconds = (performance.now() - exportStarted - pausedMs) / 1000;
     if (!result.ok && result.error !== 'cancelled') {
       const said = withoutIpcPrefix(result.error ?? '');
       // The export's file could not be written (an audio-only export learns it here): said in words naming it.

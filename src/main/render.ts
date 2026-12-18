@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ffmpegPath, hwEncoders, tailLog } from './ffmpeg';
 import { localInput } from './paths';
+import { applyPriority, cleanLoad, decoderThreadArgs, encoderThreadArgs, graphThreadArgs, shiftCpuUsed, shiftPreset } from './load';
 import { LATE_SOUND, renderWarped, segmentEnds, soundLead, soundSeek, usableWarp } from './timewarp';
 import {
   AUDIO_FX,
@@ -21,6 +22,7 @@ import {
   type ExportResult,
   type ExportSpec,
   type HwEncoder,
+  type LoadPriority,
   type MatteSpec,
   type WarpSegment,
 } from '../shared/api';
@@ -216,6 +218,7 @@ export function decoderOpen(spec: DecoderSpec): string {
   // Checked before any file is written or ffmpeg is started.
   const fps = frameRate(spec.fps);
   localInput(spec.path);
+  const load = cleanLoad(spec.load);
   const w = Math.max(2, Math.round(spec.width / 2) * 2);
   const h = Math.max(2, Math.round(spec.height / 2) * 2);
   const speed = spec.speed > 0 ? spec.speed : 1;
@@ -229,7 +232,7 @@ export function decoderOpen(spec: DecoderSpec): string {
     format === 'rgba' ? `scale=${w}:${h}:flags=bicubic` : `scale=${w}:${h}:flags=bicubic:out_range=tv`,
     `format=${format}`,
   ].join(',');
-  const args = ['-hide_banner', '-loglevel', 'error'];
+  const args = ['-hide_banner', '-loglevel', 'error', ...decoderThreadArgs(load)];
   if (DECODE_HWACCEL !== 'none' && format !== 'yuva420p') args.push('-hwaccel', DECODE_HWACCEL);
   // ffmpeg's own VP9 and VP8 decoders drop the alpha plane; libvpx keeps it. Every other codec
   // with alpha (GIF, PNG, ProRes 4444, QuickTime Animation) keeps it with ffmpeg's own decoder,
@@ -250,6 +253,7 @@ export function decoderOpen(spec: DecoderSpec): string {
     '-f', 'rawvideo', '-pix_fmt', format, 'pipe:1',
   );
   const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+  applyPriority(proc, load?.priority);
   if (script) proc.on('close', () => removeFiles([script]));
   const dec: Decoder = {
     proc,
@@ -309,6 +313,7 @@ interface Job {
   proc: ChildProcess;
   spec: ExportSpec;
   encoder: string;
+  kind: 'export' | 'matte';
   stderr: string;
   exited: Promise<number | null>;
   failed: boolean;
@@ -477,7 +482,7 @@ function bitrateArgs(mbps: number): string[] {
 }
 
 /** Encoder arguments for H.264/HEVC on the GPU or the CPU. */
-function videoCodecArgs(codec: 'h264' | 'hevc', hw: HwEncoder | null, q: Quality, bitrate?: number): string[] {
+function videoCodecArgs(codec: 'h264' | 'hevc', hw: HwEncoder | null, q: Quality, bitrate?: number, shift?: number): string[] {
   const hevc = codec === 'hevc';
   if (bitrate) {
     switch (hw) {
@@ -490,7 +495,7 @@ function videoCodecArgs(codec: 'h264' | 'hevc', hw: HwEncoder | null, q: Quality
       default:
         return [
           '-c:v', hevc ? 'libx265' : 'libx264',
-          '-preset', hevc ? pick(q, 'fast', 'faster', 'veryfast') : pick(q, 'medium', 'faster', 'veryfast'),
+          '-preset', shiftPreset(hevc ? pick(q, 'fast', 'faster', 'veryfast') : pick(q, 'medium', 'faster', 'veryfast'), shift),
           ...bitrateArgs(bitrate),
         ];
     }
@@ -509,8 +514,8 @@ function videoCodecArgs(codec: 'h264' | 'hevc', hw: HwEncoder | null, q: Quality
     }
     default:
       return hevc
-        ? ['-c:v', 'libx265', '-preset', pick(q, 'fast', 'faster', 'veryfast'), '-crf', pick(q, 20, 25, 30)]
-        : ['-c:v', 'libx264', '-preset', pick(q, 'medium', 'faster', 'veryfast'), '-crf', pick(q, 17, 21, 25)];
+        ? ['-c:v', 'libx265', '-preset', shiftPreset(pick(q, 'fast', 'faster', 'veryfast'), shift), '-crf', pick(q, 20, 25, 30)]
+        : ['-c:v', 'libx264', '-preset', shiftPreset(pick(q, 'medium', 'faster', 'veryfast'), shift), '-crf', pick(q, 17, 21, 25)];
   }
 }
 
@@ -520,7 +525,7 @@ function buildArgs(spec: ExportSpec, hwAvailable: HwEncoder[]): { args: string[]
   const hasVideo = !['mp3', 'wav'].includes(spec.format);
   const hasAudio = spec.format !== 'gif';
   const yuvInput = hasVideo && spec.pixelFormat === 'yuv420p' && spec.format !== 'gif';
-  const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', ...graphThreadArgs(spec.load)];
   const filters: string[] = [];
   let encoder: string = spec.format;
 
@@ -553,9 +558,9 @@ function buildArgs(spec: ExportSpec, hwAvailable: HwEncoder[]): { args: string[]
     case 'mp4-hevc': {
       const codec = spec.format === 'mp4' ? 'h264' : 'hevc';
       const hw = chooseEncoder(spec, hwAvailable);
-      const codecArgs = videoCodecArgs(codec, hw, q, spec.bitrate);
+      const codecArgs = videoCodecArgs(codec, hw, q, spec.bitrate, spec.load?.presetShift);
       encoder = codecArgs[1];
-      args.push(...codecArgs, '-pix_fmt', 'yuv420p', ...BT709);
+      args.push(...codecArgs, ...encoderThreadArgs(encoder, spec.load), '-pix_fmt', 'yuv420p', ...BT709);
       if (codec === 'hevc') args.push('-tag:v', 'hvc1');
       args.push('-c:a', 'aac', '-b:a', audioRate(192), '-movflags', '+faststart');
       break;
@@ -563,12 +568,12 @@ function buildArgs(spec: ExportSpec, hwAvailable: HwEncoder[]): { args: string[]
     case 'webm':
       encoder = 'libvpx-vp9';
       args.push('-c:v', 'libvpx-vp9', ...(spec.bitrate ? bitrateArgs(spec.bitrate) : ['-b:v', '0', '-crf', pick(q, 28, 32, 38)]), '-row-mt', '1', '-tile-columns', '2',
-        '-deadline', q === 'low' ? 'realtime' : 'good', '-cpu-used', pick(q, 3, 5, 8),
+        '-deadline', q === 'low' ? 'realtime' : 'good', '-cpu-used', spec.load?.presetShift ? String(shiftCpuUsed(Number(pick(q, 3, 5, 8)), spec.load.presetShift, q === 'low')) : pick(q, 3, 5, 8), ...encoderThreadArgs('libvpx-vp9', spec.load),
         '-pix_fmt', 'yuv420p', ...BT709, '-c:a', 'libopus', '-b:a', audioRate(160));
       break;
     case 'mov-prores':
       encoder = 'prores_ks';
-      args.push('-c:v', 'prores_ks', '-profile:v', pick(q, 3, 2, 0), '-pix_fmt', 'yuv422p10le', ...BT709, '-c:a', 'pcm_s16le');
+      args.push('-c:v', 'prores_ks', '-profile:v', pick(q, 3, 2, 0), ...encoderThreadArgs('prores_ks', spec.load), '-pix_fmt', 'yuv422p10le', ...BT709, '-c:a', 'pcm_s16le');
       break;
     case 'gif':
       args.push('-loop', '0');
@@ -612,6 +617,8 @@ function isFolder(file: string): boolean {
 }
 
 export async function exportStart(spec: ExportSpec): Promise<string> {
+  // Settings → Performance, checked: only numbers and known words reach ffmpeg's arguments.
+  const load = cleanLoad(spec.load);
   // Every file the sound is read from, checked before anything is laid out or started (a GIF has no sound).
   if (spec.format !== 'gif') for (const seg of spec.audio) localInput(seg.path);
   // So is the output: a folder of that name, said before any sound is laid out.
@@ -636,7 +643,7 @@ export async function exportStart(spec: ExportSpec): Promise<string> {
       }
       const file = tempFile('.wav');
       temps.push(file);
-      const heard = await renderWarped({ path: seg.path, sourceIn: seg.sourceIn, warp, from: seg.warpFrom ?? 0, duration: seg.duration }, file, abort.signal);
+      const heard = await renderWarped({ path: seg.path, sourceIn: seg.sourceIn, warp, from: seg.warpFrom ?? 0, duration: seg.duration }, file, abort.signal, load?.priority);
       if (abort.signal.aborted) throw new Error('cancelled');
       // No sound in that stretch of the file: nothing to mix (the mix is padded with silence), as for the clip without a curve.
       if (!heard) continue;
@@ -645,8 +652,8 @@ export async function exportStart(spec: ExportSpec): Promise<string> {
     }
     const hw = await hwEncoders();
     if (abort.signal.aborted) throw new Error('cancelled');
-    const { args, encoder } = buildArgs({ ...spec, audio }, hw);
-    return startJob(args, spec.outPath, encoder, temps);
+    const { args, encoder } = buildArgs({ ...spec, audio, load }, hw);
+    return startJob(args, spec.outPath, encoder, temps, 'export', load?.priority);
   } catch (e) {
     removeFiles(temps);
     // Stopped by exportCancel or killAll (the page or the process is going away): that is the reason, whatever broke on the way.
@@ -678,20 +685,22 @@ export function matteStart(spec: MatteSpec): string {
     '-deadline', 'good', '-cpu-used', '4', '-auto-alt-ref', '0',
     '-t', spec.duration.toFixed(6), spec.outPath,
   );
-  return startJob(args, spec.outPath, 'libvpx-vp9');
+  return startJob(args, spec.outPath, 'libvpx-vp9', [], 'matte', cleanLoad(spec.load)?.priority);
 }
 
-function startJob(args: string[], outPath: string, encoder: string, temps: string[] = []): string {
+function startJob(args: string[], outPath: string, encoder: string, temps: string[] = [], kind: 'export' | 'matte' = 'export', priority?: LoadPriority): string {
   const spec = { outPath } as ExportSpec;
   // Taken before ffmpeg can open the file (removeOutput).
   const before = fileState(outPath);
   const proc = spawn(ffmpegPath(), args, { windowsHide: true });
+  applyPriority(proc, priority);
   // Files made for this export go when its ffmpeg is done with them (finished, cancelled or failed).
   if (temps.length) proc.on('close', () => removeFiles(temps));
   const job: Job = {
     proc,
     spec,
     encoder,
+    kind,
     stderr: '',
     failed: false,
     before,
@@ -713,6 +722,7 @@ function startJob(args: string[], outPath: string, encoder: string, temps: strin
   });
   const id = newId('job');
   jobs.set(id, job);
+  exportJobsChanged();
   return id;
 }
 
@@ -760,6 +770,7 @@ export async function exportFinish(id: string): Promise<ExportResult> {
   job.proc.stdin?.end();
   const code = await job.exited;
   jobs.delete(id);
+  exportJobsChanged();
   if (code === 0 && !job.failed) return { ok: true, encoder: job.encoder };
   // ffmpeg failed at the end, where a sound-only export learns of any failure (and an MP4 of a disk
   // that fills up with its last packets or its index): what it began to write goes, as after a
@@ -797,6 +808,7 @@ export async function exportCancel(id: string): Promise<void> {
     return;
   }
   jobs.delete(id);
+  exportJobsChanged();
   job.proc.stdin?.destroy();
   job.proc.kill();
   await job.exited;
@@ -809,7 +821,28 @@ export function killAll(): void {
   for (const id of [...decoders.keys()]) decoderClose(id);
   for (const job of jobs.values()) job.proc.kill();
   jobs.clear();
+  exportJobsChanged();
   // The process may be ending, with no time left to hear its ffmpegs close. A file an
   // ffmpeg still holds stays listed: its 'close' handler or the next sweep removes it.
   removeFiles([...liveTemps]);
+}
+
+let exportJobsListener: ((count: number) => void) | null = null;
+let lastExportJobs = 0;
+/**
+ * Calls `cb` with the number of export jobs running here each time it changes (main/perf.ts: hold background
+ * jobs, keep the computer awake). A media worker also posts it to the main process as { type: 'exportJobs', count }.
+ */
+export function onExportJobs(cb: ((count: number) => void) | null): void {
+  exportJobsListener = cb;
+}
+/** Reports the number of export jobs (matte jobs do not count) when it changed. */
+function exportJobsChanged(): void {
+  let n = 0;
+  for (const j of jobs.values()) if (j.kind === 'export') n++;
+  if (n === lastExportJobs) return;
+  lastExportJobs = n;
+  exportJobsListener?.(n);
+  const port = (process as unknown as { parentPort?: { postMessage?: (m: unknown) => void } }).parentPort;
+  if (typeof port?.postMessage === 'function') port.postMessage({ type: 'exportJobs', count: n });
 }

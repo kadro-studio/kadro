@@ -1,7 +1,8 @@
 // User preferences, persisted in localStorage (not part of projects).
 import { create } from 'zustand';
-import type { EncoderChoice } from '../../shared/api';
+import type { AppInfo, EncoderChoice, PerfSettings } from '../../shared/api';
 import { applyTheme, DEFAULT_THEME, type ThemePrefs } from './theme';
+import { DEFAULT_PERF, normalizePerf, perfValues, cpuThreads, setCpuThreads, perfSettingsFrom, setPerfSource, type PerfMode, type PerfPrefs, type PerfValues } from './perf';
 
 export interface RecentProject {
   path: string;
@@ -65,6 +66,8 @@ export interface Prefs {
   /** Saved and installed appearance themes. */
   myThemes: { id: string; name: string; theme: ThemePrefs }[];
   recent: RecentProject[];
+  /** Settings → Performance (render-load.md §2). */
+  perf: PerfPrefs;
 }
 
 const KEY = 'vr.prefs';
@@ -100,18 +103,20 @@ const DEFAULTS: Prefs = {
   keymap: {},
   myThemes: [],
   recent: [],
+  perf: DEFAULT_PERF,
 };
 
 function load(): Prefs {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Prefs> | null;
-    return { ...DEFAULTS, ...(raw ?? {}), theme: { ...DEFAULTS.theme, ...(raw?.theme ?? {}) } };
+    return { ...DEFAULTS, ...(raw ?? {}), theme: { ...DEFAULTS.theme, ...(raw?.theme ?? {}) }, perf: normalizePerf(raw?.perf) };
   } catch {
     return { ...DEFAULTS };
   }
 }
 
 export const usePrefs = create<Prefs>(() => load());
+setPerfSource(() => usePrefs.getState().perf);
 
 usePrefs.subscribe((p, prev) => {
   if (p.theme !== prev.theme) applyTheme(p.theme);
@@ -139,4 +144,36 @@ export function forgetRecent(path: string): void {
 
 export function setTheme(patch: Partial<ThemePrefs>): void {
   usePrefs.setState((p) => ({ theme: { ...p.theme, ...patch } }));
+}
+
+/** Settings → Performance: one of the named modes (the advanced values stored for Custom stay). */
+export function setPerfMode(mode: Exclude<PerfMode, 'custom'>): void {
+  usePrefs.setState((p) => ({ perf: { ...p.perf, mode } }));
+}
+/** One advanced option changed: the mode becomes Custom, starting from the values in force. */
+export function setPerfOption(patch: Partial<PerfValues>): void {
+  usePrefs.setState((p) => ({ perf: { ...p.perf, ...perfValues(p.perf, cpuThreads()), ...patch, mode: 'custom' } }));
+}
+/** Keep the computer awake during an export; the mode stays. */
+export function setKeepAwake(on: boolean): void {
+  usePrefs.setState((p) => ({ perf: { ...p.perf, keepAwake: on } }));
+}
+/**
+ * Keeps the main process's part of Settings → Performance (job limits, keeping awake) in step with the prefs:
+ * sent at once and on every change, and the processor count asked once. App.tsx starts it with `api`.
+ */
+export function startPerfSync(target: { perfSet(s: PerfSettings): Promise<void>; appInfo(): Promise<AppInfo> }): () => void {
+  let last = '';
+  const send = (perf: unknown) => {
+    const s = perfSettingsFrom(perf);
+    const json = JSON.stringify(s);
+    if (json === last) return;
+    last = json;
+    void target.perfSet(s).catch(() => undefined);
+  };
+  send(usePrefs.getState().perf);
+  void target.appInfo().then((i) => setCpuThreads(i.cpuThreads)).catch(() => undefined);
+  return usePrefs.subscribe((p, prev) => {
+    if (p.perf !== prev.perf) send(p.perf);
+  });
 }

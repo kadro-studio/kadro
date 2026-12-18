@@ -38,11 +38,12 @@ import { clipHasAudio } from '../core/scene';
 import { hasCurve, MAX_SPEED, MIN_SPEED, mirrorCurve, smoothOf, sourceTimeAt, speedRange } from '../core/speed';
 import { clearWaveforms } from '../engine/waveforms';
 import { api } from '../api';
+import { loadArg } from './perf';
 import { ask, askText } from './prompt';
 import { APP_NAME } from '../../shared/brand';
 import { t, useLang } from '../i18n';
 import { fxName } from '../engine/fx/types';
-import { analyzeMedia, confirmTransparent, errText, importFiles } from './media';
+import { analyzeMedia, confirmTransparent, errText, importFiles, repairLiveMedia } from './media';
 import { toolFailText } from './readFail';
 import {
   commitPreview,
@@ -637,6 +638,12 @@ export function pasteAttributes(groups: AttrGroup[]): void {
       c.volume = src.volume;
       c.fadeIn = src.fadeIn;
       c.fadeOut = src.fadeOut;
+      // The fades' curves go with them; plain fades on the copied clip make the target's plain too (no curve key, as
+      // setFade leaves a clip whose curve was never chosen).
+      if (src.fadeInCurve) c.fadeInCurve = src.fadeInCurve;
+      else delete c.fadeInCurve;
+      if (src.fadeOutCurve) c.fadeOutCurve = src.fadeOutCurve;
+      else delete c.fadeOutCurve;
       c.audioFx = clone(src.audioFx);
       if (src.keyframes.volume) c.keyframes.volume = clone(src.keyframes.volume);
       else delete c.keyframes.volume;
@@ -1244,7 +1251,7 @@ export async function reverseClip(clipId: string): Promise<void> {
   try {
     const revs: MediaAsset[] = [];
     for (const part of parts) {
-      const out = await api.reverseRange(part.media.path, part.clip.in, part.clip.duration * part.clip.speed, part.media.hasAudio);
+      const out = await api.reverseRange(part.media.path, part.clip.in, part.clip.duration * part.clip.speed, part.media.hasAudio, ...loadArg('copy'));
       // A copy that cannot be read is named as its clip would have been, not by its cache name.
       const [rev] = await importFiles([out], reversedName(clipLabel(p, part.clip)));
       if (!rev) return;
@@ -1483,6 +1490,8 @@ export async function openProjectFile(path?: string): Promise<void> {
     loadProject(project, file);
     rememberRecent(file, project.name);
     for (const m of project.media) void analyzeMedia(m);
+    // Live recordings 0.4.1 kept without a duration are pointed at their indexed copies once those are ready.
+    void repairLiveMedia(project);
   } catch (e) {
     toast(t('toast.openFailed', { err: errText(e) }), 'error');
   }

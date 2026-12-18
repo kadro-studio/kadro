@@ -13,7 +13,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { ffmpegPath, ffprobePath, run } from './ffmpeg';
 import { localInput } from './paths';
-import type { WarpSegment } from '../shared/api';
+import { applyPriority } from './load';
+import type { LoadPriority, WarpSegment } from '../shared/api';
 
 /**
  * The message of a decode of a clip's sound that failed without a word from ffmpeg; the page
@@ -429,9 +430,10 @@ export interface WarpJob {
  * clip or starts after it, a range past the end of the file): the clip is
  * silent there, as it is without a curve. A file that cannot be read or has no
  * sound track still rejects, with ffmpeg's message. Once `signal` is aborted
- * the decode stops and the call rejects with 'cancelled'.
+ * the decode stops and the call rejects with 'cancelled'. `priority` lowers its
+ * ffmpeg (the export's load, Settings → Performance).
  */
-export async function renderWarped(job: WarpJob, outFile: string, signal?: AbortSignal): Promise<boolean> {
+export async function renderWarped(job: WarpJob, outFile: string, signal?: AbortSignal, priority?: LoadPriority): Promise<boolean> {
   localInput(job.path);
   const segs = usableWarp(job.warp);
   // Not reached from an export, which lays out only clips with a usable curve.
@@ -459,6 +461,7 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
     ],
     { windowsHide: true },
   );
+  applyPriority(proc, priority);
   let stderr = '';
   proc.stderr?.on('data', (c: Buffer) => {
     stderr = (stderr + c.toString()).slice(-4000);

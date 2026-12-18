@@ -10,7 +10,7 @@ import type { LinkVideo, LinkToolStatus } from '../shared/api';
 import { ffmpegPath } from './ffmpeg';
 import { renameRetrying } from './fsretry';
 
-const UA = 'Kadro/0.1 (free open-source video editor)';
+const UA = 'Kadro/0.1 (free video editor)';
 const RELEASE_API = 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest';
 const MAX_TOOL_BYTES = 64 * 1024 * 1024;
 const MAX_VIDEO = '1500M';

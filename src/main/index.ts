@@ -1,5 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, MessageChannelMain, shell, utilityProcess, type UtilityProcess } from 'electron';
 import fs from 'node:fs';
+import os from 'node:os';
+import * as perf from './perf';
 import path from 'node:path';
 import { handleMediaProtocol, registerMediaScheme } from './protocol';
 import * as media from './media';
@@ -28,8 +30,10 @@ import type {
   FileFilter,
   LibraryItem,
   LibrarySearch,
+  LoadSpec,
   MatteSpec,
   MediaKind,
+  MediaProbe,
   StabilizeOptions,
   StorageKind,
   WorkshopPublish,
@@ -132,7 +136,13 @@ function connectWorker(role: WorkerRole): void {
 
 function startWorker(role: WorkerRole): void {
   const child = utilityProcess.fork(path.join(__dirname, '../worker/index.js'), [], { serviceName: `${APP_NAME} ${role}` });
+  // The worker's render.ts says how many exports it runs (Settings → Performance: hold jobs, keep awake).
+  child.on('message', (m: { type?: string; count?: unknown } | null) => {
+    if (m?.type === 'exportJobs') perf.exportJobs(role, Number(m.count) || 0);
+  });
   child.on('exit', () => {
+    // Its exports ended with it.
+    perf.exportJobs(role, 0);
     if (workers[role] === child) delete workers[role];
     if (quitting) return;
     // A worker that died during an export leaves its temp files: once its ffmpegs are gone, they go too.
@@ -210,6 +220,13 @@ function createWindow(): void {
     connectWorker('encode');
     // A reloaded page cannot receive what a task of the old page makes (and could start the same one again).
     stopMediaTasks();
+    // Nor can it send frames to the exports and read the decoders the old page ran here through the IPC fallback
+    // (before its worker ports connected, or with no worker). They end, as the workers end theirs when the new
+    // page's port arrives: their ffmpegs would wait for ever, and render.ts would go on counting them, keeping the
+    // hold and the keep-awake on. The new page has none here yet: it starts them only on a user action (an
+    // export, automatic subtitles of the whole project, removing a background).
+    render.killAll();
+    perf.perfReset();
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -247,10 +264,14 @@ function createWindow(): void {
   });
   win.on('closed', () => {
     win = null;
+    perf.dropWaitingJobs();
+    perf.perfReset();
   });
 }
 
 function registerIpc(): void {
+  // Exports run here too when the page has no worker channel (the IPC fallback).
+  render.onExportJobs((n) => perf.exportJobs('main', n));
   ipcMain.handle('dialog:openMedia', async () => {
     const r = await dialog.showOpenDialog(win!, {
       properties: ['openFile', 'multiSelections'],
@@ -292,6 +313,7 @@ function registerIpc(): void {
   ipcMain.handle('fs:exists', (_e, p: string) => fs.existsSync(p));
 
   ipcMain.handle('media:probe', (_e, p: string) => media.probe(p));
+  ipcMain.handle('media:indexed', (_e, p: string, info: MediaProbe) => media.indexedMedia(p, info));
   ipcMain.handle('media:thumbnail', (_e, p: string, kind: MediaKind, duration: number) => media.thumbnail(p, kind, duration));
   ipcMain.handle('media:filmstrip', (_e, p: string, w: number, h: number, d: number) => media.filmstrip(p, w, h, d));
   ipcMain.handle('media:waveform', (_e, p: string) => media.waveform(p));
@@ -303,22 +325,22 @@ function registerIpc(): void {
   ipcMain.handle('ai:cacheGet', (_e, url: string) => media.modelCacheGet(url));
   ipcMain.handle('ai:cachePut', (_e, url: string, data: Uint8Array) => media.modelCachePut(url, data));
   ipcMain.handle('export:matteStart', (_e, spec: MatteSpec) => render.matteStart(spec));
-  ipcMain.handle('media:reverse', (e, p: string, start: number, duration: number, withAudio: boolean) =>
+  ipcMain.handle('media:reverse', (e, p: string, start: number, duration: number, withAudio: boolean, load?: LoadSpec) =>
     media.reverseRange(p, start, duration, withAudio, (progress) => {
       if (!e.sender.isDestroyed()) e.sender.send('media:proxyProgress', p, progress);
-    }),
+    }, load),
   );
   const taskProgress = (e: Electron.IpcMainInvokeEvent, taskId: string) => (progress: number) => {
     if (!e.sender.isDestroyed()) e.sender.send('media:taskProgress', taskId, progress);
   };
-  ipcMain.handle('media:stabilize', (e, p: string, start: number, duration: number, opts: StabilizeOptions, taskId: string) =>
-    cancellable(taskId, (signal) => media.stabilize(p, start, duration, opts, taskProgress(e, taskId), signal)),
+  ipcMain.handle('media:stabilize', (e, p: string, start: number, duration: number, opts: StabilizeOptions, taskId: string, load?: LoadSpec) =>
+    cancellable(taskId, (signal) => media.stabilize(p, start, duration, opts, taskProgress(e, taskId), signal, load)),
   );
-  ipcMain.handle('media:denoise', (e, p: string, opts: DenoiseOptions, taskId: string) =>
-    cancellable(taskId, (signal) => media.denoise(p, opts, taskProgress(e, taskId), signal)),
+  ipcMain.handle('media:denoise', (e, p: string, opts: DenoiseOptions, taskId: string, load?: LoadSpec) =>
+    cancellable(taskId, (signal) => media.denoise(p, opts, taskProgress(e, taskId), signal, load)),
   );
-  ipcMain.handle('media:slowMotion', (e, p: string, start: number, duration: number, factor: number, mode: 'flow' | 'blend', taskId: string) =>
-    cancellable(taskId, (signal) => media.slowMotion(p, start, duration, factor, mode, taskProgress(e, taskId), signal)),
+  ipcMain.handle('media:slowMotion', (e, p: string, start: number, duration: number, factor: number, mode: 'flow' | 'blend', taskId: string, load?: LoadSpec) =>
+    cancellable(taskId, (signal) => media.slowMotion(p, start, duration, factor, mode, taskProgress(e, taskId), signal, load)),
   );
   ipcMain.handle('media:cancelTask', (_e, taskId: string) => {
     mediaTasks.get(taskId)?.abort();
@@ -327,10 +349,10 @@ function registerIpc(): void {
   ipcMain.handle('library:search', (_e, q: LibrarySearch) => library.searchLibrary(q));
   ipcMain.handle('library:download', (e, item: LibraryItem, taskId: string) => library.downloadLibraryItem(item, taskProgress(e, taskId)));
   ipcMain.handle('media:scenes', (_e, p: string, start: number, duration: number, threshold: number) => media.detectScenes(p, start, duration, threshold));
-  ipcMain.handle('media:proxy', (e, p: string, kind: MediaKind, duration: number) =>
+  ipcMain.handle('media:proxy', (e, p: string, kind: MediaKind, duration: number, load?: LoadSpec) =>
     media.proxy(p, kind, duration, (progress) => {
       if (!e.sender.isDestroyed()) e.sender.send('media:proxyProgress', p, progress);
-    }),
+    }, load),
   );
 
   ipcMain.handle('mods:list', () => mods.listMods());
@@ -376,6 +398,7 @@ function registerIpc(): void {
     return r.canceled ? [] : r.filePaths;
   });
   ipcMain.handle('export:hwEncoders', () => hwEncoders());
+  ipcMain.handle('perf:set', (_e, s: unknown) => perf.setPerf(perf.cleanPerfSettings(s)));
   ipcMain.handle('export:start', (_e, spec: ExportSpec) => render.exportStart(spec));
   ipcMain.handle('export:frame', (_e, id: string, data: Uint8Array) => render.exportFrame(id, data));
   ipcMain.handle('export:finish', (_e, id: string) => render.exportFinish(id));
@@ -469,7 +492,17 @@ function registerIpc(): void {
     ffmpegVersion: await ffmpegVersion(),
     firstRun: !process.env.KADRO_USER_DATA || !!process.env.KADRO_FIRST_RUN,
     store: updates.store,
+    cpuThreads: os.availableParallelism(),
   }));
+  // The system's preferred languages (automatic subtitles start on the first Whisper knows), asked on every
+  // request: no copy is kept, so a change in Windows' settings counts at the next opening of the dialog.
+  ipcMain.handle('app:languages', () => {
+    try {
+      return app.getPreferredSystemLanguages();
+    } catch {
+      return [];
+    }
+  });
 }
 
 /** Carries AI models, installed mods and UI preferences over from the pre-rename data folder. */
@@ -512,5 +545,10 @@ app.on('will-quit', () => {
   for (const w of Object.values(workers)) w?.kill();
   render.killAll();
   stopMediaTasks();
+  // An indexed copy being made stops too (its ffmpeg would outlive the app); the next import makes it again.
+  media.stopIndexedCopies();
+  // Background jobs still waiting never start (their ffmpeg would outlive the app); the keep-awake goes.
+  perf.dropWaitingJobs();
+  perf.perfReset();
 });
 app.on('window-all-closed', () => app.quit());

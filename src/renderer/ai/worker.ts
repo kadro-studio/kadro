@@ -3,7 +3,7 @@
 // matting) off the UI thread, on the GPU through WebGPU when available.
 // Models are downloaded from Hugging Face on first use and cached by the browser.
 import { env, pipeline, RawImage } from '@huggingface/transformers';
-import type { AiRequest, AiResponse, AsrChunk, CacheReply } from './protocol';
+import { ASR_CHUNK_SECONDS, ASR_STRIDE_SECONDS, type AiRequest, type AiResponse, type AsrChunk, type CacheReply } from './protocol';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -81,17 +81,17 @@ async function getPipe(task: string, model: string, options: (d: Device) => Reco
   return p;
 }
 
-async function transcribe(audio: Float32Array, model: string, language: string | null): Promise<AsrChunk[]> {
+async function transcribe(audio: Float32Array, model: string, language: string): Promise<AsrChunk[]> {
   const asr = await getPipe('automatic-speech-recognition', model, (d) => ({
     dtype: d === 'webgpu' ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } : 'q8',
   }));
   post({ id: current, type: 'progress', stage: 'run', progress: 0 });
   const out = await asr(audio, {
-    language: language ?? undefined,
+    language,
     task: 'transcribe',
     return_timestamps: true,
-    chunk_length_s: 30,
-    stride_length_s: 5,
+    chunk_length_s: ASR_CHUNK_SECONDS,
+    stride_length_s: ASR_STRIDE_SECONDS,
   });
   const chunks = (out?.chunks ?? []) as { text: string; timestamp: [number, number | null] }[];
   return chunks

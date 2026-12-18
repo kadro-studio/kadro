@@ -10,7 +10,7 @@ import { api } from './api';
 import { APP_NAME } from '../shared/brand';
 import { useT, useLang } from './i18n';
 import { handleCloseRequest, openDialog, openProjectFile, setLeftTab, syncDirtyFlag } from './store/actions';
-import { usePrefs } from './store/prefs';
+import { startPerfSync, usePrefs } from './store/prefs';
 import { PromptHost } from './components/PromptHost';
 import { TooltipHost } from './ui/Tooltip';
 import { isDirty, toast, useEditor } from './store/editor';
@@ -106,6 +106,8 @@ export function App() {
       // storage unavailable
     }
   }, [layout]);
+
+  useEffect(() => startPerfSync(api), []);
 
   useEffect(() => {
     window.addEventListener('keydown', handleKeyDown);

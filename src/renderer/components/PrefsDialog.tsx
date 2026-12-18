@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { create } from 'zustand';
-import type { StorageInfo, StorageKind } from '../../shared/api';
+import type { EncoderChoice, HwEncoder, LoadPriority, StorageInfo, StorageKind } from '../../shared/api';
 import { api } from '../api';
 import { setRuntime, toast, useEditor } from '../store/editor';
 import { analyzeMedia } from '../store/media';
@@ -9,7 +9,8 @@ import { openAccount, refreshAccount, signIn, signOut, useWorkshop } from '../st
 import { themePreview } from '../workshop/items';
 import { uid } from '../core/project';
 import { setLang, useLang, useT, type I18nKey, type Params } from '../i18n';
-import { setPrefs, setTheme, usePrefs } from '../store/prefs';
+import { setKeepAwake, setPerfMode, setPerfOption, setPrefs, setTheme, usePrefs } from '../store/prefs';
+import { cpuThreads, HW_ENCODER_NAMES, JOB_CHOICES, PACE_CHOICES, PERF_MODE_IDS, perfValues, setCpuThreads, threadChoices } from '../store/perf';
 import { ACCENTS, SURFACES, type Corners } from '../store/theme';
 import { Modal } from './Modal';
 import { openDialog } from '../store/actions';
@@ -551,8 +552,91 @@ function InterfacePage() {
 function PerformancePage() {
   const t = useT();
   const prefs = usePrefs();
+  const perf = prefs.perf;
+  const [open, setOpen] = useState(perf.mode === 'custom');
+  const [hw, setHw] = useState<HwEncoder[]>([]);
+  const [cpu, setCpu] = useState(cpuThreads());
+  useEffect(() => {
+    void api.hwEncoders().then(setHw).catch(() => undefined);
+    void api
+      .appInfo()
+      .then((i) => {
+        setCpuThreads(i.cpuThreads);
+        setCpu(cpuThreads());
+      })
+      .catch(() => undefined);
+  }, []);
+  const v = perfValues(perf, cpu);
+  const hint = (key: I18nKey) => (
+    <span className="panel-hint" style={{ margin: '-4px 0 0' }}>
+      {t(key)}
+    </span>
+  );
+  const select = (label: I18nKey, value: number | string, options: [string | number, string][], set: (x: string) => void) => (
+    <div className="field">
+      <label className="field-label">{t(label)}</label>
+      <select className="select" aria-label={t(label)} value={value} onChange={(e) => set(e.target.value)}>
+        {options.map(([val, text]) => (
+          <option key={val} value={val}>
+            {text}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
   return (
     <>
+      <div className="field">
+        <label className="field-label">{t('prefs.perf.mode')}</label>
+        <div className="seg" role="group" aria-label={t('prefs.perf.mode')}>
+          {PERF_MODE_IDS.map((m) => (
+            <button key={m} className={perf.mode === m ? 'active' : ''} aria-pressed={perf.mode === m} onClick={() => setPerfMode(m)}>
+              {t(`prefs.perf.${m}` as I18nKey)}
+            </button>
+          ))}
+          {perf.mode === 'custom' && (
+            <button className="active" aria-pressed disabled>
+              {t('prefs.perf.custom')}
+            </button>
+          )}
+        </div>
+      </div>
+      {hint(perf.mode === 'custom' ? 'prefs.perf.customHint' : (`prefs.perf.${perf.mode}Hint` as I18nKey))}
+      <label className="field toggle-field">
+        <span className="field-label">{t('prefs.perf.awake')}</span>
+        <input type="checkbox" className="switch" checked={perf.keepAwake} onChange={(e) => setKeepAwake(e.target.checked)} />
+      </label>
+      {hint('prefs.perf.awakeHint')}
+      {select(
+        'export.encoder',
+        prefs.encoder,
+        [['auto', `${t('export.enc.auto')} — ${hw.length ? HW_ENCODER_NAMES[hw[0]] : t('export.enc.cpu')}`], ['cpu', t('export.enc.cpu')], ...hw.map((x) => [x, HW_ENCODER_NAMES[x]] as [string, string])],
+        (x) => setPrefs({ encoder: x as EncoderChoice }),
+      )}
+      {hint('prefs.perf.encoderHint')}
+      <button className="link-btn perf-advanced" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+        {t('prefs.perf.advanced')}
+      </button>
+      {open && (
+        <>
+          {select('prefs.perf.threads', v.threads, threadChoices(cpu, v.threads).map((n) => [n, n === 0 ? t('prefs.perf.threadsAuto', { n: cpu }) : String(n)]), (x) => setPerfOption({ threads: Number(x) }))}
+          {hint('prefs.perf.threadsHint')}
+          {select('prefs.perf.priority', v.priority, (['normal', 'below', 'low'] as const).map((p) => [p, t(`prefs.perf.prio.${p}` as I18nKey)]), (x) => setPerfOption({ priority: x as LoadPriority }))}
+          {hint('prefs.perf.priorityHint')}
+          {select('prefs.perf.preset', v.presetShift, [[0, t('prefs.perf.preset.default')], [1, t('prefs.perf.preset.faster')], [-1, t('prefs.perf.preset.slower')]], (x) => setPerfOption({ presetShift: Number(x) as -1 | 0 | 1 }))}
+          {hint('prefs.perf.presetHint')}
+          {select('prefs.perf.jobs', v.maxJobs, JOB_CHOICES.map((n) => [n, n === 0 ? t('prefs.perf.jobsAny') : String(n)]), (x) => setPerfOption({ maxJobs: Number(x) }))}
+          {hint('prefs.perf.jobsHint')}
+          <label className="field toggle-field">
+            <span className="field-label">{t('prefs.perf.holdJobs')}</span>
+            <input type="checkbox" className="switch" checked={v.holdJobs} onChange={(e) => setPerfOption({ holdJobs: e.target.checked })} />
+          </label>
+          {hint('prefs.perf.holdJobsHint')}
+          {select('prefs.perf.pace', v.paceFps, PACE_CHOICES.map((n) => [n, n === 0 ? t('prefs.perf.paceNone') : t('prefs.perf.paceFps', { n })]), (x) => setPerfOption({ paceFps: Number(x) }))}
+          {hint('prefs.perf.paceHint')}
+        </>
+      )}
       <label className="field toggle-field">
         <span className="field-label">{t('prefs.autoProxy')}</span>
         <input type="checkbox" className="switch" checked={prefs.autoProxy} onChange={(e) => setPrefs({ autoProxy: e.target.checked })} />

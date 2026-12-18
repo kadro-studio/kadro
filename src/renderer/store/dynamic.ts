@@ -2,6 +2,7 @@
 // boomerangs (speed curves are in store/speed.ts). Each one is a single undo step.
 import type { Draft } from 'immer';
 import { api } from '../api';
+import { loadArg } from './perf';
 import { beatKeyframes, cameraMove, everyNth, type BeatFx, type CameraMove } from '../core/dynamic';
 import { cloneClip, insertClip } from '../core/edit';
 import { insertGap } from '../core/links';
@@ -226,7 +227,7 @@ export async function makeBoomerang(clipId: string, cycles = 1): Promise<boolean
   if (clipsChanged([clip], 'dyn.boomerang', f.track.id)) return false;
   toast(t('dyn.boomerangWorking'));
   try {
-    const out = await api.reverseRange(m.path, clip.in, clip.duration * clip.speed, false);
+    const out = await api.reverseRange(m.path, clip.in, clip.duration * clip.speed, false, ...loadArg('copy'));
     const [rev] = await importFiles([out]);
     if (!rev || clipsChanged([clip], 'dyn.boomerang', f.track.id)) return false;
     const fps = p.settings.fps;

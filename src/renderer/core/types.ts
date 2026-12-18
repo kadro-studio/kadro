@@ -451,6 +451,11 @@ export interface MediaAsset {
   beatsOff?: true;
   /** A smooth slow-motion copy (Clip.smoothFactor): where its frames come from. */
   smoothOf?: SmoothSource;
+  /**
+   * The file the user picked, when `path` is the indexed copy Kadro made of it (a Matroska/WebM file written live:
+   * store/media.ts fileToEdit). A copy that is gone is made again from it (analyzeMedia). Absent otherwise.
+   */
+  original?: string;
 }
 
 /**
@@ -509,6 +514,8 @@ export interface MediaRuntime {
   /** An editing proxy is being built in the background (media stays usable). */
   optimizing: boolean;
   progress: number;
+  /** Its proxy waits for its turn (Performance: job limit, hold during export). */
+  queued?: boolean;
   error: string | null;
   hasWaveform: boolean;
   /**

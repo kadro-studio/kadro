@@ -65,7 +65,7 @@ async function init(): Promise<void> {
   await ready;
 }
 
-export async function transcribe(audio: Float32Array, model: string, language: string | null, onProgress?: (p: AiProgress) => void): Promise<AsrChunk[]> {
+export async function transcribe(audio: Float32Array, model: string, language: string, onProgress?: (p: AiProgress) => void): Promise<AsrChunk[]> {
   await init();
   return (await request({ type: 'asr', audio, model, language }, [audio.buffer], onProgress)) as AsrChunk[];
 }

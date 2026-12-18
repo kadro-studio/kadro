@@ -361,6 +361,17 @@ function fileOnly(m: MediaAsset): MediaAsset {
   return typeof m.path === 'string' && !ADDRESS.test(m.path) ? m : { ...m, path: '' };
 }
 
+/**
+ * A media entry with the file its indexed copy was made from (MediaAsset.original) read from a file: kept as it is
+ * when it names a file (a non-empty string that is no address, as fileOnly decides for path); the field is dropped
+ * otherwise.
+ */
+function withOriginal(m: MediaAsset): MediaAsset {
+  if (m.original === undefined || (typeof m.original === 'string' && m.original && !ADDRESS.test(m.original))) return m;
+  const { original: _bad, ...rest } = m;
+  return rest;
+}
+
 /** Fills defaults into a project loaded from disk (older or hand-edited files). */
 export function normalizeProject(raw: unknown): Project {
   const src = (raw ?? {}) as Partial<Project>;
@@ -446,7 +457,7 @@ export function normalizeProject(raw: unknown): Project {
     version: 1,
     name: src.name ?? 'Untitled',
     settings,
-    media: media.map(withSmoothSource),
+    media: media.map(withSmoothSource).map(withOriginal),
     tracks,
     markers: Array.isArray(src.markers) ? src.markers : [],
     fx: Array.isArray(src.fx) ? src.fx : [],

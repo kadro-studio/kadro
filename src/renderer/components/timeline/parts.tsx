@@ -501,6 +501,8 @@ export interface ClipViewProps {
   onPointerDown: (e: React.PointerEvent, clip: Clip, part: 'body' | 'l' | 'r') => void;
   onFadeDown: (e: React.PointerEvent, clip: Clip, side: 'in' | 'out') => void;
   onContextMenu: (e: React.MouseEvent, clip: Clip) => void;
+  /** A double-click on the clip (the Timeline moves the playhead to its start). Optional: other callers render without it. */
+  onDoubleClick?: (e: React.MouseEvent, clip: Clip) => void;
 }
 
 export const ClipView = memo(function ClipView(p: ClipViewProps) {
@@ -544,6 +546,7 @@ export const ClipView = memo(function ClipView(p: ClipViewProps) {
       style={{ left, width }}
       onPointerDown={(e) => p.onPointerDown(e, clip, 'body')}
       onContextMenu={(e) => p.onContextMenu(e, clip)}
+      onDoubleClick={(e) => p.onDoubleClick?.(e, clip)}
       title={clip.name}
     >
       <div className="clip-label" style={ramp ? { visibility: 'hidden' } : undefined}>

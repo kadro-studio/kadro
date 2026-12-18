@@ -537,6 +537,20 @@ export function Timeline() {
     }
   };
 
+  // A double-click on a clip's body with the Selection tool pauses and moves the playhead to the clip's start (a ramp's
+  // piece: the start of the whole ramp, drawn as one clip). Only on the clip itself: its trim edges and fade handles
+  // (the children that take the pointer) keep their own gestures. Locked tracks too: it only moves the playhead.
+  const onClipDoubleClick = (e: React.MouseEvent, clip: Clip) => {
+    if (e.button !== 0 || e.target !== e.currentTarget || e.shiftKey || e.ctrlKey || e.metaKey) return;
+    const s = useEditor.getState();
+    if (s.tool !== 'select') return;
+    const found = findClip(s.project, clip.id);
+    if (!found) return;
+    const run = runs.get(found.track.id)?.find((r) => r.ids.includes(clip.id));
+    player.pause();
+    player.seek(run ? run.start : found.clip.start);
+  };
+
   // Fades: drag a top corner of a clip, like in Vegas. Linked partners with the same edge fade too.
   const onFadeDown = (e: React.PointerEvent, clip: Clip, side: 'in' | 'out') => {
     if (e.button !== 0) return;
@@ -1111,6 +1125,7 @@ export function Timeline() {
                       onPointerDown={onClipPointerDown}
                       onFadeDown={onFadeDown}
                       onContextMenu={clipMenu}
+                      onDoubleClick={onClipDoubleClick}
                     />
                   ))}
                   {(runs.get(track.id) ?? []).map((run) => (
