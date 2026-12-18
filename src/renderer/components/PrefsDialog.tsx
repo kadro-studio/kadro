@@ -1,3 +1,4 @@
+import { resetTips } from './Hints';
 import { useEffect, useState } from 'react';
 import { create } from 'zustand';
 import type { EncoderChoice, HwEncoder, LoadPriority, StorageInfo, StorageKind } from '../../shared/api';
@@ -499,13 +500,15 @@ function InterfacePage() {
     </>
   );
   const reset = () => {
-    setPrefs({ simpleMode: false, layoutMirror: false, hiddenToolbar: [], hiddenTabs: [], timelineWheel: 'scroll', clipThumbs: true, clipWaves: true, transitionDuration: 0.6 });
+    resetTips();
+    setPrefs({ simpleMode: false, showHints: true, layoutMirror: false, hiddenToolbar: [], hiddenTabs: [], timelineWheel: 'scroll', clipThumbs: true, clipWaves: true, transitionDuration: 0.6 });
     window.dispatchEvent(new Event('kadro:resetLayout'));
     toast(t('ui.resetDone'), 'success');
   };
   return (
     <>
       {toggle('simpleMode', 'simple.label', 'ui.simpleHint')}
+      {toggle('showHints', 'ui.hints', 'ui.hintsHint')}
       {toggle('layoutMirror', 'ui.mirror', 'ui.mirrorHint')}
       <div className="field">
         <label className="field-label">{t('ui.wheel')}</label>

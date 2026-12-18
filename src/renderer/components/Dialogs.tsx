@@ -751,11 +751,11 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
     void api.appInfo().then(setInfo);
   }, []);
   return (
-    <Modal title={t('menu.about')} onClose={onClose} footer={<button className="btn primary" onClick={onClose}>{t('common.ok')}</button>}>
+    <Modal title={t('menu.about')} onClose={onClose} footer={<button className="btn" onClick={onClose}>{t('common.ok')}</button>}>
       <div className="row" style={{ alignItems: 'center', gap: 12 }}>
-        <img className="brand-logo" src="./logo.png" alt="" draggable={false} style={{ width: 48, height: 48, flex: 'none', borderRadius: 12 }} />
+        <img className="brand-logo" src="./logo.png" alt="" draggable={false} style={{ width: 48, height: 48, flex: 'none', borderRadius: 'calc(10px * var(--r))' }} />
         <div>
-          <div style={{ fontSize: 18, fontWeight: 700 }}>{APP_NAME} {info?.version}</div>
+          <div style={{ fontSize: 16, fontWeight: 600 }}>{APP_NAME} {info?.version}</div>
           <div className="panel-hint" style={{ margin: 0 }}>
             {t('app.tagline')}
           </div>

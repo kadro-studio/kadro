@@ -1,3 +1,4 @@
+import { MediaTip } from './Hints';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { fxOfKind, useFx } from '../engine/fx/registry';
 import { drawFxFrame, filterThumbnail, fxThumbnail, lookThumbnail, THUMB_SIZE } from '../engine/fx/thumbs';
@@ -10,7 +11,7 @@ import { mediaUrl } from '../../shared/api';
 import { FILTERS, TRANSITIONS } from '../core/effects';
 import { emptySlot } from '../core/project';
 import { TEXT_PRESETS } from '../core/textPresets';
-import { formatBytes, formatDuration } from '../core/time';
+import { formatNumber, formatBytes, formatDuration } from '../core/time';
 import type { MediaAsset } from '../core/types';
 import { t, useLang, useT, type I18nKey } from '../i18n';
 import { api } from '../api';
@@ -84,7 +85,7 @@ export function LeftPanel() {
       <nav className="rail" onContextMenu={railMenu}>
         {tabs.map((x) => (
           <button key={x.id} className={`rail-btn ${tab === x.id ? 'active' : ''}`} onClick={() => setLeftTab(x.id)} title={t(x.label)}>
-            <Icon name={x.icon} size={19} />
+            <Icon name={x.icon} size={16} />
             <span className="rail-label">{t(x.label)}</span>
           </button>
         ))}
@@ -131,18 +132,18 @@ function MediaPanel() {
         }
       }}
       onDrop={onDrop}
-      style={{ minHeight: '100%' }}
+      className="media-panel"
     >
       <div className="panel-toolbar">
-        <button className="btn primary" onClick={() => void importViaDialog()}>
+        <button className={media.length ? 'btn small' : 'btn small primary'} onClick={() => void importViaDialog()}>
           <Icon name="import" size={16} />
           {t('media.import')}
         </button>
-        <button className="btn" onClick={() => openDialog('autoMontage')} title={t('mt.tip')}>
+        <button className="btn small" onClick={() => openDialog('autoMontage')} title={t('mt.tip')}>
           <Icon name="wand" size={16} />
           {t('mt.short')}
         </button>
-        <button className="btn" onClick={() => openDialog('link')} title={t('link.title')}>
+        <button className="btn small" onClick={() => openDialog('link')} title={t('link.title')}>
           <Icon name="globe" size={16} />
           {t('media.fromLink')}
         </button>
@@ -169,6 +170,7 @@ function MediaPanel() {
           ))}
         </div>
       )}
+      {media.length > 0 && <MediaTip />}
     </div>
   );
 }
@@ -203,6 +205,7 @@ function SlotCard({ m }: { m: MediaAsset }) {
 }
 
 function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
+  const lang = useLang((s) => s.lang);
   const t = useT();
   const rt = useEditor((s) => s.runtime[m.id]);
   const icon: IconName = m.kind === 'audio' ? 'music' : m.kind === 'image' ? 'image' : 'film';
@@ -241,7 +244,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
       title={`${m.name}\n${m.width ? `${m.width}×${m.height} · ` : ''}${formatBytes(m.size, t)}\n${m.original || m.path}`}
     >
       <div className={`media-thumb ${m.kind === 'audio' ? 'audio' : ''}`} style={thumbStyle}>
-        {!rt?.thumb && <Icon name={icon} size={28} />}
+        {!rt?.thumb && <Icon name={icon} size={m.kind === 'audio' ? 20 : 28} />}
       </div>
       <div className="media-badge">
         <Icon name={icon} size={11} />
@@ -268,8 +271,10 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
       <div className="media-info">
         <div className="media-name">{m.name}</div>
         <div className="media-meta">
-          <span>{m.kind === 'audio' ? t('media.audio') : m.width ? `${m.width}×${m.height}` : ''}</span>
-          {m.kind === 'video' && <span>{t('common.fps', { fps: Math.round(m.fps * 100) / 100 })}</span>}
+          <span>{[
+            m.kind === 'audio' ? t('media.audio') : m.width ? `${m.width}×${m.height}` : '',
+            m.kind === 'video' ? t('common.fps', { fps: formatNumber(m.fps, lang) }) : '',
+          ].filter(Boolean).join(' · ')}</span>
         </div>
       </div>
       {status === 'proxying' && (

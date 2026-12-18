@@ -77,7 +77,7 @@ export function TopBar() {
           <Icon name="settings" />
         </button>
         <button className="btn primary export-btn" onClick={() => openDialog('export')}>
-          <Icon name="export" size={16} />
+          <Icon name="export" size={14} />
           {t('top.export')}
         </button>
       </div>

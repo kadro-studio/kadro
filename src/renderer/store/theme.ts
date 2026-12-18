@@ -35,14 +35,34 @@ function cssVar(name: string): string {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
+function buttonColors(accent: string) {
+  const hex = /^#[0-9a-f]{6}$/i.test(accent) ? accent : DEFAULT_THEME.accent;
+  const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const shade = (black: number) => rgb.map((v) => Math.round(v * (100 - black) / 100));
+  const luminance = (channels: number[]) => channels.reduce((sum, channel, i) => {
+    const v = channel / 255;
+    return sum + [0.2126, 0.7152, 0.0722][i] * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  }, 0);
+  const darkInk = luminance(rgb) > 0.3;
+  let black = 14;
+  while (!darkInk && black < 40 && 1.05 / (luminance(shade(black)) + 0.05) < 4.5) black += 2;
+  const color = (amount: number) => 'rgb(' + shade(amount).join(', ') + ')';
+  // Match the default red hover at 22% black. Custom accents use a six-point step.
+  return { fill: color(black), hover: color(black + (accent === DEFAULT_THEME.accent ? 8 : 6)), ink: darkInk ? '#111114' : '#fff' };
+}
+
 export function applyTheme(p: ThemePrefs): void {
   const root = document.documentElement;
+  const button = buttonColors(p.accent);
+  root.style.setProperty('--accent-btn', button.fill);
+  root.style.setProperty('--accent-btn-hover', button.hover);
+  root.style.setProperty('--on-accent', button.ink);
   root.dataset.surface = p.surface;
   root.style.setProperty('--accent', p.accent);
   root.style.setProperty('--r', String(CORNER_SCALE[p.corners] ?? 1));
   root.classList.toggle('calm', p.calm);
   // The native caption buttons are painted by Windows; keep them in step.
-  api.setAppearance({ titleBarColor: cssVar('--bg'), symbolColor: cssVar('--text-dim'), zoom: p.uiScale });
+  api.setAppearance({ titleBarColor: cssVar('--panel'), symbolColor: cssVar('--text-dim'), zoom: p.uiScale });
   window.dispatchEvent(new Event('themechange'));
 }
 

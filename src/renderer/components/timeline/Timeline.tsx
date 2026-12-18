@@ -1,3 +1,4 @@
+import { TimelineHints } from '../Hints';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Draft } from 'immer';
 import { clearRange, insertClip, trimBounds, trimEndTo, trimStartTo } from '../../core/edit';
@@ -138,14 +139,14 @@ function snapDelta(edges: number[], points: number[], threshold: number): { delt
   return { delta, at };
 }
 
-export const TOOLS: { id: Tool; icon: IconName; label: I18nKey; command: string }[] = [
-  { id: 'select', icon: 'cursor', label: 'tl.select', command: 'toolSelect' },
+export const TOOLS: { id: Tool; icon: IconName; label: I18nKey; short?: I18nKey; command: string }[] = [
+  { id: 'select', icon: 'cursor', label: 'tl.select', short: 'tl.short.select', command: 'toolSelect' },
   { id: 'forward', icon: 'forward', label: 'tool.forward', command: 'toolForward' },
   { id: 'ripple', icon: 'ripple', label: 'tool.ripple', command: 'toolRipple' },
   { id: 'roll', icon: 'roll', label: 'tool.roll', command: 'toolRoll' },
   { id: 'slip', icon: 'slip', label: 'tool.slip', command: 'toolSlip' },
   { id: 'slide', icon: 'slide', label: 'tool.slide', command: 'toolSlide' },
-  { id: 'razor', icon: 'razor', label: 'tl.razor', command: 'toolRazor' },
+  { id: 'razor', icon: 'razor', label: 'tl.razor', short: 'tl.short.razor', command: 'toolRazor' },
 ];
 
 /** Toolbar buttons besides the tools, each of which the user can hide. */
@@ -1012,20 +1013,20 @@ export function Timeline() {
     <div className="timeline">
       <div className="tl-toolbar" onContextMenu={toolbarMenu} title={t('tb.customizeHint')}>
         {TOOLS.filter((x) => (!simple || x.id === 'select' || x.id === 'razor') && show(`tool:${x.id}`)).map((x) => (
-          <IconButton key={x.id} icon={x.icon} title={tip(t(x.label), x.command)} active={tool === x.id} onClick={() => useEditor.setState({ tool: x.id })} />
+          <IconButton key={x.id} icon={x.icon} title={tip(t(x.label), x.command)} label={x.short && t(x.short)} current={tool === x.id} onClick={() => useEditor.setState({ tool: x.id })} />
         ))}
         <div className="sep" />
         {show('undo') && <IconButton icon="undo" title={withShortcut(t('menu.undo'), 'undo')} disabled={!canUndo} onClick={undo} />}
         {show('undo') && <IconButton icon="redo" title={withShortcut(t('menu.redo'), 'redo')} disabled={!canRedo} onClick={redo} />}
         <div className="sep" />
-        {show('split') && <IconButton icon="scissors" title={withShortcut(t('tl.split'), 'split')} onClick={() => splitAt(s().playhead)} />}
-        {show('delete') && <IconButton icon="trash" title={withShortcut(t('tl.delete'), 'delete')} disabled={selection.length === 0} onClick={() => deleteSelection(false)} />}
-        {show('marker') && <IconButton icon="marker" title={withShortcut(t('tl.marker'), 'marker')} onClick={() => addMarker()} />}
+        {show('split') && <IconButton icon="scissors" label={t('tl.split')} title={withShortcut(t('tl.split'), 'split')} onClick={() => splitAt(s().playhead)} />}
+        {show('delete') && <IconButton icon="trash" label={t('tl.delete')} title={withShortcut(t('tl.delete'), 'delete')} disabled={selection.length === 0} onClick={() => deleteSelection(false)} />}
+        {show('marker') && <IconButton icon="marker" label={t('tl.short.marker')} title={withShortcut(t('tl.marker'), 'marker')} onClick={() => addMarker()} />}
         {show('voice') && <IconButton icon="mic" title={t('vo.title')} onClick={() => openDialog('voiceover')} />}
         {show('montage') && <IconButton icon="wand" title={t('mt.tip')} onClick={() => openDialog('autoMontage')} />}
         {show('dynamic') && <IconButton icon="zap" title={t('dyn.tip')} onClick={() => openDynamic(firstVideoSelected() ? 'ramp' : 'camera')} />}
         <div className="sep" />
-        {show('snap') && <IconButton icon="magnet" title={withShortcut(t('tl.snap'), 'snapping')} active={snapping} onClick={() => useEditor.setState({ snapping: !snapping })} />}
+        {show('snap') && <IconButton icon="magnet" label={t('tl.snap')} title={withShortcut(t('tl.snap'), 'snapping')} active={snapping} onClick={() => useEditor.setState({ snapping: !snapping })} />}
         {show('link') && <IconButton icon="link" title={withShortcut(t('tl.linkingTip'), 'linking')} active={linking} onClick={() => useEditor.setState({ linking: !linking })} />}
         <div className="spacer" />
         {show('tracks') && <IconButton icon="film" title={t('tl.addVideoTrack')} onClick={() => addTrack('video')} />}
@@ -1046,7 +1047,7 @@ export function Timeline() {
             <IconButton icon="plus" title={withShortcut(t('tl.zoomIn'), 'zoomIn')} onClick={() => zoomBy(1.4)} />
           </>
         )}
-        <IconButton icon="fit" title={withShortcut(t('tl.fit'), 'zoomFit')} onClick={() => zoomToFit(view.w - HEADER_W)} />
+        <IconButton icon="fit" label={t('tl.short.fit')} title={withShortcut(t('tl.fit'), 'zoomFit')} onClick={() => zoomToFit(view.w - HEADER_W)} />
       </div>
       <div
         className={`tl-scroll tool-${tool}`}
@@ -1167,6 +1168,7 @@ export function Timeline() {
           )}
         </div>
       </div>
+      <TimelineHints />
     </div>
   );
 }

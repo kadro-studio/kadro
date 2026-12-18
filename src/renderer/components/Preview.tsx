@@ -330,7 +330,7 @@ function Transport({ stageRef }: { stageRef: React.RefObject<HTMLDivElement | nu
         <IconButton icon="toStart" title={withShortcut(t('preview.toStart'), 'goStart')} onClick={() => player.seek(0)} />
         <IconButton icon="stepBack" title={withShortcut(t('preview.prevFrame'), 'frameBack')} onClick={() => player.stepFrames(-1)} />
         <button className="play-btn" title={withShortcut(playing ? t('preview.pause') : t('preview.play'), 'playPause')} onClick={() => player.toggle()}>
-          <Icon name={playing ? 'pause' : 'play'} size={18} />
+          <Icon name={playing ? 'pause' : 'play'} size={14} />
         </button>
         <IconButton icon="stepFwd" title={withShortcut(t('preview.nextFrame'), 'frameForward')} onClick={() => player.stepFrames(1)} />
         <IconButton icon="toEnd" title={withShortcut(t('preview.toEnd'), 'goEnd')} onClick={() => player.seek(duration)} />

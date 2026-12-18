@@ -82,7 +82,7 @@ const FILLED = new Set<string>(['play', 'pause', 'stepBack', 'stepFwd', 'toStart
 
 export type IconName = keyof typeof PATHS;
 
-export function Icon({ name, size = 18, className, filled }: { name: IconName; size?: number; className?: string; filled?: boolean }) {
+export function Icon({ name, size = 16, className, filled }: { name: IconName; size?: number; className?: string; filled?: boolean }) {
   const fill = filled ?? FILLED.has(name);
   return (
     <svg
@@ -92,12 +92,12 @@ export function Icon({ name, size = 18, className, filled }: { name: IconName; s
       viewBox="0 0 24 24"
       fill={fill ? 'currentColor' : 'none'}
       stroke="currentColor"
-      strokeWidth={fill ? 0.6 : 1.7}
+      strokeWidth={fill ? 0.6 : 1.35}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      <path d={PATHS[name]} />
+      <path vectorEffect="non-scaling-stroke" d={PATHS[name]} />
     </svg>
   );
 }

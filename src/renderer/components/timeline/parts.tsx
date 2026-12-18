@@ -130,7 +130,7 @@ export function TrackHeader({ track, height, onContextMenu }: { track: Track; he
       <div className="track-name" onDoubleClick={() => (setName(track.name), setEditing(true))}>
         <span
           className="track-kind"
-          style={{ background: `var(--clip-${track.kind})`, '--kind-glow': `var(--clip-${track.kind})` } as React.CSSProperties}
+          style={{ background: `var(--clip-${track.kind})` } as React.CSSProperties}
         />
         {editing ? (
           <input
@@ -154,7 +154,7 @@ export function TrackHeader({ track, height, onContextMenu }: { track: Track; he
       {track.kind === 'video' && (
         <IconButton
           icon={track.hidden ? 'eyeOff' : 'eye'}
-          size={15}
+          size={14}
           className="small"
           title={t('tl.hide')}
           active={track.hidden}
@@ -163,7 +163,7 @@ export function TrackHeader({ track, height, onContextMenu }: { track: Track; he
       )}
       <IconButton
         icon={track.muted ? 'volumeOff' : 'volume'}
-        size={15}
+        size={14}
         className="small"
         title={t('tl.mute')}
         active={track.muted}
@@ -178,7 +178,7 @@ export function TrackHeader({ track, height, onContextMenu }: { track: Track; he
       </button>
       <IconButton
         icon={track.locked ? 'lock' : 'unlock'}
-        size={15}
+        size={14}
         className="small"
         title={t('tl.lock')}
         active={track.locked}
@@ -510,7 +510,7 @@ export const ClipView = memo(function ClipView(p: ClipViewProps) {
   const { clip, track, pps } = p;
   const left = clip.start * pps;
   const width = Math.max(2, clip.duration * pps);
-  const bodyH = p.height - 6 - 17 - 2;
+  const bodyH = p.height - 4 - 16 - 1; // Clip insets, label and bottom frame.
   const hasAudio = clip.type === 'audio' || (clip.type === 'video' && !clip.detached && !!p.media?.hasAudio);
   // The ticks of the file's grid, unless it is a weak grid left out of all the music (rhythm.ts timelineGrid).
   const beatGrid = useEditor((s) => (p.media ? timelineGrid(s.project, p.media) : undefined));
@@ -561,7 +561,7 @@ export const ClipView = memo(function ClipView(p: ClipViewProps) {
         {showStrip && <Filmstrip clip={clip} rt={p.rt} pps={pps} height={bodyH} />}
         {clip.type === 'color' && <div className="clip-strip" style={{ background: clip.color, opacity: 0.85 }} />}
         {clip.type === 'shape' && clip.shape && <div className="clip-strip" style={{ background: clip.shape.fill, opacity: 0.6 }} />}
-        {hasAudio && waves && <Waveform clip={clip} pps={pps} color={clip.type === 'audio' ? '#a5f3d0' : 'rgba(255,255,255,0.8)'} waveVersion={p.waveVersion} />}
+        {hasAudio && waves && <Waveform clip={clip} pps={pps} color={clip.type === 'audio' ? themeColor('--clip-wave', '#a5f3d0') : 'rgba(255,255,255,0.8)'} waveVersion={p.waveVersion} />}
         {ticks && <BeatTicks clip={clip} grid={beatGrid} pps={pps} />}
         {(ramp || hasCurve(clip)) && (
           // The speed line keeps to the body, under the band of beat ticks when there is one: in the

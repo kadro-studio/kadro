@@ -40,6 +40,7 @@ export interface Prefs {
   simpleMode: boolean;
   /** The welcome screen has been answered. */
   onboarded: boolean;
+  showHints: boolean;
   /** Media panel on the right, the inspector on the left. */
   layoutMirror: boolean;
   /** Timeline toolbar buttons the user has hidden ('tool:razor', 'zoom'…). */
@@ -89,6 +90,7 @@ const DEFAULTS: Prefs = {
   newProjectFps: 30,
   simpleMode: false,
   onboarded: false,
+  showHints: true,
   layoutMirror: false,
   hiddenToolbar: [],
   hiddenTabs: [],
@@ -109,6 +111,7 @@ const DEFAULTS: Prefs = {
 function load(): Prefs {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Prefs> | null;
+    if (raw && raw.showHints === undefined) raw.showHints = !raw.onboarded;
     return { ...DEFAULTS, ...(raw ?? {}), theme: { ...DEFAULTS.theme, ...(raw?.theme ?? {}) }, perf: normalizePerf(raw?.perf) };
   } catch {
     return { ...DEFAULTS };

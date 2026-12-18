@@ -1,10 +1,11 @@
+import { hideTip, KeyframeHint } from './Hints';
 import type { Draft } from 'immer';
 import { ANIMATIONS, FILTERS, LOOPS, TRANSITIONS } from '../core/effects';
 import { fillScale, stretchOf } from '../core/geometry';
 import { isAnimated, keyframeAt, propValue, setPropAt, toggleKeyframe, clearKeyframes } from '../core/keyframes';
 import { defaultAdjust, defaultCrop, defaultTransform, defaultWheels, emptySlot, findClip, maxClipDuration, mediaMap, projectDuration } from '../core/project';
 import { clipHasAudio } from '../core/scene';
-import { formatTimecode } from '../core/time';
+import { formatNumber, formatTimecode } from '../core/time';
 import type { Adjust, AnimProp, BlendMode, Clip, FadeCurve, MediaAsset, Project, ShapeKind, ShapeStyle, TextAlign } from '../core/types';
 import { player } from '../engine/player';
 import { useLang, useT, type I18nKey } from '../i18n';
@@ -177,6 +178,7 @@ export function Inspector() {
 type Setter = ReturnType<typeof clipSetter>;
 
 function ProjectInfo({ project }: { project: Project }) {
+  const lang = useLang((s) => s.lang);
   const t = useT();
   const s = project.settings;
   return (
@@ -194,7 +196,7 @@ function ProjectInfo({ project }: { project: Project }) {
               {s.width}×{s.height}
             </dd>
             <dt>{t('insp.frameRate')}</dt>
-            <dd>{t('common.fps', { fps: s.fps })}</dd>
+            <dd>{t('common.fps', { fps: formatNumber(s.fps, lang) })}</dd>
             <dt>{t('insp.duration')}</dt>
             <dd>{formatTimecode(projectDuration(project), s.fps)}</dd>
           </dl>
@@ -246,7 +248,7 @@ function ClipSection({ clip, set, fps }: { clip: Clip; set: Setter; fps: number 
   const t = useT();
   return (
     <Section id="clip" title={t('sec.clip')}>
-      {clip.type !== 'text' && <TextField label={t('p.name')} value={clip.name} onChange={(v, f) => set((c) => void (c.name = v), f)} />}
+      {clip.type !== 'text' && <TextField inline label={t('p.name')} value={clip.name} onChange={(v, f) => set((c) => void (c.name = v), f)} />}
       <dl className="info-table">
         <dt>{t('p.start')}</dt>
         <dd className="timecode">{formatTimecode(clip.start, fps)}</dd>
@@ -265,11 +267,13 @@ function kfControl(clip: Clip, prop: AnimProp, local: number, fps: number): Keyf
   return {
     animated: isAnimated(clip, prop),
     atKey: !!keyframeAt(clip, prop, local, tol),
-    onToggle: () =>
+    onToggle: () => {
       edit((d) => {
         const c = d.tracks.flatMap((tr) => tr.clips).find((x) => x.id === clip.id);
         if (c) toggleKeyframe(c, prop, local, tol);
-      }),
+      });
+      hideTip('kf');
+    },
     onPrev: () => {
       const prev = [...kfs].reverse().find((k) => k.t < local - tol);
       if (prev) player.seek(clip.start + prev.t);
@@ -341,6 +345,7 @@ function TransformSection({ clip, m, local, project, set }: { clip: Clip; m: Med
         onChange={(v, f) => setProp('rotation', v, f)} keyframe={kfControl(clip, 'rotation', local, fps)} />
       <SliderField label={t('p.opacity')} value={Math.round(prop('opacity') * 100)} min={0} max={100} step={1} unit="%" defaultValue={100}
         onChange={(v, f) => setProp('opacity', v / 100, f)} keyframe={kfControl(clip, 'opacity', local, fps)} />
+      <KeyframeHint clip={clip} />
       <MotionBlurField clip={clip} set={set} />
       <div className="row">
         <button className="btn small" onClick={() => setProp('scale', 1, true)}>

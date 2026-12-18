@@ -1,13 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useT } from '../i18n';
+import { formatNumber } from '../core/time';
+import { useLang, useT, type Lang } from '../i18n';
 import { Icon } from './Icon';
 
 /** Value change callback: `final` is true when the gesture ends (one undo step). */
 export type OnValue<T> = (value: T, final: boolean) => void;
 
-function fmt(v: number, step: number): string {
+function fmt(v: number, step: number, lang: Lang): string {
   const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
-  return v.toFixed(decimals);
+  return formatNumber(v, lang, decimals);
 }
 
 export interface KeyframeControl {
@@ -43,11 +44,12 @@ export function SliderField({
   softMax?: number;
 }) {
   const t = useT();
-  const [text, setText] = useState(fmt(value, step));
+  const lang = useLang((s) => s.lang);
+  const [text, setText] = useState(() => fmt(value, step, lang));
   const [focused, setFocused] = useState(false);
   useEffect(() => {
-    if (!focused) setText(fmt(value, step));
-  }, [value, step, focused]);
+    if (!focused) setText(fmt(value, step, lang));
+  }, [value, step, focused, lang]);
   // The number as the box showed it when it got focus (null: left with Escape, nothing to commit). Leaving the box
   // commits only a number that was changed: it shows the value rounded, and committing that would move the value, or
   // set a keyframe.
@@ -90,7 +92,7 @@ export function SliderField({
     shownAtFocus.current = null;
     const v = Number(text.replace(',', '.'));
     if (was !== null && text !== was && Number.isFinite(v)) onChange(Math.min(max, Math.max(min, v)), true);
-    else setText(fmt(value, step));
+    else setText(fmt(value, step, lang));
   };
 
   // Filled part of the track: from the zero point for bipolar ranges, else from the start.
@@ -149,31 +151,33 @@ export function SliderField({
             letGo();
           }}
         />
-        <input
-          className="num-input"
-          value={text}
-          onFocus={(e) => {
-            setFocused(true);
-            shownAtFocus.current = e.target.value;
-            e.target.select();
-          }}
-          onBlur={() => {
-            setFocused(false);
-            commitText();
-          }}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
-            if (e.key === 'Escape') {
-              // Leaves the box as it was: the blur that follows commits nothing.
-              shownAtFocus.current = null;
-              setText(fmt(value, step));
+        <span className="num-box">
+          <input
+            className="num-input"
+            value={text}
+            onFocus={(e) => {
+              setFocused(true);
+              shownAtFocus.current = e.target.value;
+              e.target.select();
+            }}
+            onBlur={() => {
               setFocused(false);
-              (e.target as HTMLInputElement).blur();
-            }
-          }}
-        />
-        {unit && <span className="unit">{unit}</span>}
+              commitText();
+            }}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') {
+                // Leaves the box as it was: the blur that follows commits nothing.
+                shownAtFocus.current = null;
+                setText(fmt(value, step, lang));
+                setFocused(false);
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+          />
+          {unit && <span className="unit">{unit}</span>}
+        </span>
         {keyframe && <KeyframeButtons kf={keyframe} />}
       </div>
     </div>
@@ -181,21 +185,26 @@ export function SliderField({
 }
 
 export function KeyframeButtons({ kf }: { kf: KeyframeControl }) {
+  const t = useT();
   return (
     <span className="kf-buttons">
-      <button className="icon-btn tiny" disabled={!kf.animated} onClick={kf.onPrev} title="◀">
-        <Icon name="chevronLeft" size={12} />
-      </button>
+      {kf.animated && (
+        <button className="icon-btn tiny" onClick={kf.onPrev} title="◀">
+          <Icon name="chevronLeft" size={12} />
+        </button>
+      )}
       <button
         className={`icon-btn tiny kf-toggle ${kf.atKey ? 'on' : kf.animated ? 'animated' : ''}`}
         onClick={kf.onToggle}
-        title="Keyframe"
+        title={t('p.keyframe')}
       >
         <Icon name="diamond" size={12} filled={kf.atKey} />
       </button>
-      <button className="icon-btn tiny" disabled={!kf.animated} onClick={kf.onNext} title="▶">
-        <Icon name="chevronRight" size={12} />
-      </button>
+      {kf.animated && (
+        <button className="icon-btn tiny" onClick={kf.onNext} title="▶">
+          <Icon name="chevronRight" size={12} />
+        </button>
+      )}
     </span>
   );
 }
@@ -261,7 +270,7 @@ export function ColorField({ label, value, onChange }: { label: string; value: s
   );
 }
 
-export function TextField({ label, value, onChange, multiline }: { label: string; value: string; onChange: OnValue<string>; multiline?: boolean }) {
+export function TextField({ label, value, onChange, multiline, inline }: { inline?: boolean; label: string; value: string; onChange: OnValue<string>; multiline?: boolean }) {
   const [text, setText] = useState(value);
   const [focused, setFocused] = useState(false);
   // Typing in the multi-line field shows each change live (uncommitted); leaving the
@@ -281,8 +290,8 @@ export function TextField({ label, value, onChange, multiline }: { label: string
     },
   };
   return (
-    <div className="field">
-      <label className="field-label">{label}</label>
+    <div className={inline ? 'field inline-field' : 'field'}>
+      <label className="field-label" title={label}>{label}</label>
       {multiline ? (
         <textarea
           className="text-input"
@@ -326,7 +335,7 @@ export function Section({ id, title, children, actions }: { id: string; title: s
   return (
     <section className={`insp-section ${open ? 'open' : ''}`}>
       <header onClick={toggle}>
-        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={14} />
+        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
         <span>{title}</span>
         <span className="section-actions" onClick={(e) => e.stopPropagation()}>
           {actions}
@@ -402,21 +411,26 @@ export function IconButton({
   title,
   onClick,
   active,
+  current,
+  label,
   disabled,
-  size = 18,
+  size = 16,
   className = '',
 }: {
   icon: Parameters<typeof Icon>[0]['name'];
   title: string;
   onClick: () => void;
   active?: boolean;
+  current?: boolean;
+  label?: string;
   disabled?: boolean;
   size?: number;
   className?: string;
 }) {
   return (
-    <button className={`icon-btn ${active ? 'active' : ''} ${className}`} title={title} onClick={onClick} disabled={disabled}>
+    <button className={`icon-btn ${active ? 'active' : ''} ${current ? 'current' : ''} ${label ? 'labelled' : ''} ${className}`} title={title} onClick={onClick} disabled={disabled}>
       <Icon name={icon} size={size} />
+      {label && <span className="btn-label">{label}</span>}
     </button>
   );
 }

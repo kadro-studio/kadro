@@ -1,3 +1,4 @@
+import type { Lang } from '../i18n';
 import type { I18nKey } from '../i18n/en';
 
 export const EPS = 1e-6;
@@ -81,4 +82,11 @@ export function formatBytes(n: number, t?: (key: I18nKey, params?: Record<string
     i++;
   }
   return say(units[i], v.toFixed(v < 10 ? 1 : 0));
+}
+
+export function formatNumber(v: number, lang: Lang, maxDigits = 2): string {
+  return new Intl.NumberFormat({ uk: 'uk-UA', ru: 'ru-RU', en: 'en-US' }[lang], {
+    maximumFractionDigits: maxDigits,
+    useGrouping: false,
+  }).format(v);
 }
