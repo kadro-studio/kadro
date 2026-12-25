@@ -10443,6 +10443,82 @@
      "other": 0
     }
    }
+  },
+  {
+   "at": "2026-12-25T23:52:08.438Z",
+   "since": "2026-12-25T19:43:45Z",
+   "counts": {
+    "v0.6.0": {
+     "setup": 33,
+     "portable": 7,
+     "updates": 41,
+     "blockmap": 19,
+     "other": 0
+    },
+    "v0.5.0": {
+     "setup": 383,
+     "portable": 73,
+     "updates": 770,
+     "blockmap": 132,
+     "other": 0
+    },
+    "v0.4.1": {
+     "setup": 2001,
+     "portable": 665,
+     "updates": 4536,
+     "blockmap": 131,
+     "other": 0
+    },
+    "v0.4.0": {
+     "setup": 6,
+     "portable": 14,
+     "updates": 5,
+     "blockmap": 1,
+     "other": 0
+    },
+    "v0.3.0": {
+     "setup": 8,
+     "portable": 3,
+     "updates": 9,
+     "blockmap": 3,
+     "other": 0
+    },
+    "v0.2.1": {
+     "setup": 2,
+     "portable": 2,
+     "updates": 1,
+     "blockmap": 1,
+     "other": 0
+    },
+    "v0.2.0": {
+     "setup": 1,
+     "portable": 1,
+     "updates": 1,
+     "blockmap": 1,
+     "other": 0
+    },
+    "animate-v0.2.0": {
+     "setup": 10,
+     "portable": 0,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    },
+    "v0.1.1": {
+     "setup": 8,
+     "portable": 7,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    },
+    "v0.1.0": {
+     "setup": 8,
+     "portable": 4,
+     "updates": 0,
+     "blockmap": 0,
+     "other": 0
+    }
+   }
   }
  ]
 }
