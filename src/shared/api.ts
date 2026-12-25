@@ -23,7 +23,20 @@ export interface MediaProbe {
   colorSpace: string | null;
   /** Video carries an alpha channel (e.g. VP9 with alpha). */
   hasAlpha: boolean;
+  /**
+   * The second of the file's own clock from which its clips are counted (main/media.ts clockStart: where its first
+   * picture or first sound track starts), for the containers of SEEK_BY_CLOCK only; missing for every other one, and
+   * when ffprobe does not tell.
+   */
+  startTime?: number;
 }
+
+/**
+ * Files of the import list that ffmpeg seeks by time stamps alone, so that a jump into them may land after the moment
+ * asked for, on a picture that is no key frame: MPEG transport streams (.ts, .mts, .m2ts), MPEG program streams (.mpg,
+ * .mpeg), and .flv, whose first second alone is reached wrongly.
+ */
+export const SEEK_BY_CLOCK = /\.(?:ts|mts|m2ts|mpg|mpeg|flv)$/i;
 
 export interface FilmstripInfo {
   /** Horizontal sprite of `count` tiles, each tileW x tileH. */
@@ -72,6 +85,12 @@ export interface DecoderSpec {
    * Missing: a .webm is read as VP9 (as all transparent sources were before), the rest natively.
    */
   codec?: string;
+  /**
+   * For a file of SEEK_BY_CLOCK, what the probe told of it: the second its clock starts at (MediaProbe.startTime) and
+   * how long a picture lasts, seconds. The frames are then found and placed by the file's own time stamps. Missing (any
+   * other file, a failed probe, the tools): the read is ffmpeg's plain seek, as before.
+   */
+  clock?: { start: number; frame: number };
   /** Settings → Performance: threads and priority of the decoder (absent = as before). */
   load?: LoadSpec;
 }
@@ -159,6 +178,11 @@ export interface DenoiseOptions {
   strength: number;
   /** Also cut rumble and hiss outside the speech band. */
   voice: boolean;
+  /**
+   * 'classic' (the default when absent): FFmpeg's afftdn. 'neural': the bundled RNNoise model (arnndn), made for
+   * speech; `voice` is then not used.
+   */
+  method?: 'classic' | 'neural';
 }
 
 export interface Loudness {
@@ -166,6 +190,24 @@ export interface Loudness {
   lufs: number;
   /** True peak, dBTP. */
   peak: number;
+}
+
+/** The pre-export check's sound pass (batch B, B1b): the export's sound segments, as ExportSpec.audio, and its length. */
+export interface SoundCheckSpec {
+  audio: AudioSegment[];
+  duration: number;
+}
+
+/** What the pre-export check heard in the export's mix. */
+export interface SoundCheck {
+  /** Integrated loudness, LUFS (-Infinity: no sound at all). */
+  lufs: number;
+  /** Seconds of silence from the start (the whole duration when there is no sound). */
+  lead: number;
+  /** The meter used: loudnorm up to 120 s, ebur128 beyond (main/loudness.ts); none without sound. */
+  meter: 'loudnorm' | 'ebur128' | 'none';
+  /** As ExportResult.soundCuts. */
+  cuts?: SoundCut[];
 }
 
 /** Bakes an AI alpha matte into a transparent copy of a source range. */
@@ -327,12 +369,20 @@ export interface ExportStats {
   finish: number;
 }
 
+/** A clip on a speed curve whose sound broke off (its file is damaged or incomplete): silent from `at`, a second of the export, on. */
+export interface SoundCut {
+  path: string;
+  at: number;
+}
+
 export interface ExportResult {
   ok: boolean;
   error?: string;
   stats?: ExportStats;
   /** ffmpeg encoder that produced the file, e.g. h264_nvenc. */
   encoder?: string;
+  /** Only when there are any. */
+  soundCuts?: SoundCut[];
 }
 
 export interface AppInfo {
@@ -611,6 +661,8 @@ export interface VrApi {
    */
   cancelTask(taskId: string): Promise<void>;
   measureLoudness(path: string, start: number, duration: number): Promise<Loudness>;
+  /** The pre-export check's sound pass over the export's mix; cancelTask(taskId) stops it (rejects 'cancelled'). */
+  soundCheck(spec: SoundCheckSpec, taskId: string): Promise<SoundCheck>;
   /** Shot changes in a source range (seconds from start); threshold 0..1. */
   detectScenes(path: string, start: number, duration: number, threshold: number): Promise<number[]>;
   onTaskProgress(cb: (taskId: string, progress: number) => void): () => void;

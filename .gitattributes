@@ -2,3 +2,6 @@
 *.png binary
 *.jpg binary
 *.ico binary
+# The RNNoise model and its licence must stay byte-exact (SHA-256 in rnnoise/README.md).
+rnnoise/*.rnnn -text
+rnnoise/COPYING -text

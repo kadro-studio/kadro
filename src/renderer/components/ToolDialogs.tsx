@@ -49,6 +49,7 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
   const [slowMode, setSlowMode] = useState<'flow' | 'blend'>('flow');
   const [strength, setStrength] = useState(50);
   const [voice, setVoice] = useState(true);
+  const [denoiseMethod, setDenoiseMethod] = useState<'classic' | 'neural'>('classic');
   const [target, setTarget] = useState<string>('-14');
   const [sensitivity, setSensitivity] = useState(50);
   const [beatMode, setBeatMode] = useState<'beats' | 'onsets'>('beats');
@@ -70,7 +71,8 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
     try {
       if (kind === 'stabilize') ok = await stabilizeClip(targets[0], { smoothing, zoom }, setProgress, signal);
       else if (kind === 'slowmo') ok = await smoothSlowMotion(targets[0], slowMode, setProgress, signal);
-      else if (kind === 'denoise') ok = await denoiseClip(targets[0], { strength, voice }, setProgress, signal);
+      // The classic filter is asked for exactly as before (no method), so its copies stay the same.
+      else if (kind === 'denoise') ok = await denoiseClip(targets[0], denoiseMethod === 'neural' ? { strength, voice: false, method: 'neural' } : { strength, voice }, setProgress, signal);
       else if (kind === 'loudness') {
         const n = await normalizeLoudness(targets, Number(target), setProgress);
         ok = n > 0;
@@ -162,8 +164,22 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
       )}
       {kind === 'denoise' && (
         <>
+          <SelectField
+            label={t('enh.method')}
+            value={denoiseMethod}
+            options={[
+              { value: 'classic', label: t('enh.methodClassic') },
+              { value: 'neural', label: t('enh.methodNeural') },
+            ]}
+            onChange={setDenoiseMethod}
+          />
+          {denoiseMethod === 'neural' && (
+            <p className="panel-hint b3-neural-hint" style={{ margin: 0 }}>
+              {t('enh.neuralHint')}
+            </p>
+          )}
           <SliderField label={t('enh.strength')} value={strength} min={0} max={100} unit="%" defaultValue={50} onChange={(v) => setStrength(v)} />
-          <ToggleField label={t('enh.voice')} value={voice} onChange={setVoice} />
+          {denoiseMethod === 'classic' && <ToggleField label={t('enh.voice')} value={voice} onChange={setVoice} />}
         </>
       )}
       {kind === 'loudness' && (

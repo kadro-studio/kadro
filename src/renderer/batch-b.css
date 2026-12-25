@@ -1,0 +1,179 @@
+/* Batch B (global update): styles of the new UI of the batch. One file, existing CSS variables only.
+   The shapes follow the restyled windows of styles.css: flat panels, 6 px corners, --text-meta for hint texts. */
+
+/* B4: command palette (Ctrl+K) */
+.cp-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 12vh;
+  background: rgba(4, 4, 6, 0.5);
+  animation: fade-in 0.12s ease-out;
+}
+.cp {
+  width: 560px;
+  max-width: calc(100vw - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  /* As .modal in styles.css. */
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: calc(6px * var(--r));
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+}
+.cp-input {
+  padding: 8px 10px;
+  font-size: 14px;
+}
+.cp-list {
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cp-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: calc(4px * var(--r));
+  color: var(--text);
+  cursor: pointer;
+}
+.cp-row.active {
+  background: var(--panel-4);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.cp-row.off {
+  color: var(--text-mute);
+  cursor: default;
+  opacity: 0.55;
+}
+.cp-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The key chip is a kbd: styles.css draws it. Here it is quieter than in the hint strip (a long list of them). */
+.cp-key {
+  flex: none;
+  font-weight: 400;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.cp-empty {
+  padding: 14px 10px;
+  color: var(--text-meta);
+  text-align: center;
+}
+.cp-foot {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--text-meta);
+}
+.cp-tag {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+/* B1a: safe-zones overlay, laid over the rendered frame inside .preview-stage */
+.sz {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  overflow: hidden;
+}
+.sz-area {
+  position: absolute;
+  background: rgba(10, 10, 14, 0.55);
+}
+.sz-area[data-zone='top'],
+.sz-area[data-zone='bottom'] {
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.55);
+  border-width: 0;
+}
+.sz-area[data-zone='top'] { border-bottom-width: 1px; }
+.sz-area[data-zone='bottom'] { border-top-width: 1px; }
+.sz-label {
+  position: absolute;
+  padding: 1px 6px;
+  font-size: 11px;
+  /* On the preview's stage, which stays dark on the light surface too: a fixed light colour, as styles.css gives the
+     stage's own texts there. */
+  color: #f0f0f3;
+  background: rgba(10, 10, 14, 0.75);
+  border-radius: calc(4px * var(--r));
+  /* Clicks go through to the preview (titles often sit here); the label itself says when a zone is approximate. */
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* B1b: pre-export check in the export dialog */
+.pc {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+}
+.pc-run svg {
+  margin-right: 4px;
+}
+.pc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  border-radius: calc(6px * var(--r));
+}
+.pc-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.pc-item > svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--warning);
+}
+.pc-item > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pc-item.pc-error > svg {
+  color: var(--text-mute);
+}
+.pc-note {
+  font-size: 11px;
+  color: var(--text-meta);
+}
+.pc-clean {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--success-ink);
+}
+.pc-clean > svg {
+  flex: none;
+  color: var(--success);
+}

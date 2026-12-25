@@ -84,8 +84,14 @@ export function formatBytes(n: number, t?: (key: I18nKey, params?: Record<string
   return say(units[i], v.toFixed(v < 10 ? 1 : 0));
 }
 
-export function formatNumber(v: number, lang: Lang, maxDigits = 2): string {
-  return new Intl.NumberFormat({ uk: 'uk-UA', ru: 'ru-RU', en: 'en-US' }[lang], {
+/**
+ * A number with a decimal point in every interface language («29.97»), like the speed labels and messages beside
+ * it, no digit grouping: up to maxDigits decimals and at least minDigits (number boxes pass both, to keep «1.20»).
+ * The language changes nothing here; callers still pass it.
+ */
+export function formatNumber(v: number, _lang: Lang, maxDigits = 2, minDigits = 0): string {
+  return new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: minDigits,
     maximumFractionDigits: maxDigits,
     useGrouping: false,
   }).format(v);

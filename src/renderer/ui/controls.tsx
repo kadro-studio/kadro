@@ -8,7 +8,10 @@ export type OnValue<T> = (value: T, final: boolean) => void;
 
 function fmt(v: number, step: number, lang: Lang): string {
   const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
-  return formatNumber(v, lang, decimals);
+  // A fixed number of decimals («1.20», not «1.2»): the text keeps its width while a slider is dragged. Rounded
+  // first, as toFixed rounds, so that -0 and a value that rounds to zero from below (-0.004) read «0.00», not «-0.00».
+  const shown = Number(v.toFixed(decimals));
+  return formatNumber(shown === 0 ? 0 : shown, lang, decimals, decimals);
 }
 
 export interface KeyframeControl {
@@ -73,6 +76,7 @@ export function SliderField({
   // change the next time the browser sends one (the 'change' after a drag, a click or a key): nothing was moved
   // there, and taking it would put the step in place of the value the field holds, as a second undo step.
   const rangeEl = useRef<HTMLInputElement>(null);
+  const numEl = useRef<HTMLInputElement>(null);
   const drawn = useRef<string | null>(null);
   useLayoutEffect(() => {
     drawn.current = rangeEl.current?.value ?? null;
@@ -151,8 +155,17 @@ export function SliderField({
             letGo();
           }}
         />
-        <span className="num-box">
+        <span
+          className="num-box"
+          // A press on the unit or on the box's edge goes to the number, as a press anywhere in the old field did.
+          onMouseDown={(e) => {
+            if (e.target === numEl.current) return;
+            e.preventDefault();
+            numEl.current?.focus();
+          }}
+        >
           <input
+            ref={numEl}
             className="num-input"
             value={text}
             onFocus={(e) => {
@@ -187,11 +200,18 @@ export function SliderField({
 export function KeyframeButtons({ kf }: { kf: KeyframeControl }) {
   const t = useT();
   return (
+    // Both arrows stand before the diamond, in room the row keeps for them (.kf-buttons): the diamond stays at the
+    // row's right end, under the pointer that set the first keyframe, and the slider and the number box stay put.
     <span className="kf-buttons">
       {kf.animated && (
-        <button className="icon-btn tiny" onClick={kf.onPrev} title="◀">
-          <Icon name="chevronLeft" size={12} />
-        </button>
+        <>
+          <button className="icon-btn tiny" onClick={kf.onPrev} title="◀">
+            <Icon name="chevronLeft" size={12} />
+          </button>
+          <button className="icon-btn tiny" onClick={kf.onNext} title="▶">
+            <Icon name="chevronRight" size={12} />
+          </button>
+        </>
       )}
       <button
         className={`icon-btn tiny kf-toggle ${kf.atKey ? 'on' : kf.animated ? 'animated' : ''}`}
@@ -200,11 +220,6 @@ export function KeyframeButtons({ kf }: { kf: KeyframeControl }) {
       >
         <Icon name="diamond" size={12} filled={kf.atKey} />
       </button>
-      {kf.animated && (
-        <button className="icon-btn tiny" onClick={kf.onNext} title="▶">
-          <Icon name="chevronRight" size={12} />
-        </button>
-      )}
     </span>
   );
 }

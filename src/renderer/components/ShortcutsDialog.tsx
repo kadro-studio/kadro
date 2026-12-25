@@ -1,5 +1,6 @@
 // Keyboard shortcuts: every command can be bound to any key combination.
 import { useEffect, useMemo, useState } from 'react';
+import { searchNorm } from '../core/searchNorm';
 import { useT, type I18nKey } from '../i18n';
 import {
   assignCombo,
@@ -31,6 +32,25 @@ const MOUSE: { key: I18nKey; keys: MouseKey[] }[] = [
 ];
 const keyName = (k: MouseKey, t: (key: I18nKey) => string): string => (k === 'Ctrl' || k === 'Alt' ? k : t(k));
 
+/**
+ * The commands whose name or keys hold the query, by group. Names are compared as in the command palette's search
+ * (any apostrophe finds ’); keys as they are written, since ' and ` are two different keys. Exported for checks.
+ */
+export function filterCommands(query: string, keymap: Record<string, string[]>, t: (key: I18nKey) => string) {
+  const q = query.trim();
+  const name = searchNorm(q);
+  const key = q.toLowerCase();
+  return COMMAND_GROUPS.map((g) => ({
+    group: g,
+    commands: COMMANDS.filter((c) => {
+      if (c.group !== g) return false;
+      if (!q) return true;
+      const keys = bindingsOf(c.id, keymap).map(comboLabel).join(' ').toLowerCase();
+      return searchNorm(t(c.label)).includes(name) || keys.includes(key);
+    }),
+  })).filter((g) => g.commands.length > 0);
+}
+
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
   const keymap = usePrefs((p) => p.keymap);
@@ -61,18 +81,7 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [capture, t]);
 
-  const groups = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return COMMAND_GROUPS.map((g) => ({
-      group: g,
-      commands: COMMANDS.filter((c) => {
-        if (c.group !== g) return false;
-        if (!q) return true;
-        const keys = bindingsOf(c.id, keymap).map(comboLabel).join(' ').toLowerCase();
-        return t(c.label).toLowerCase().includes(q) || keys.includes(q);
-      }),
-    })).filter((g) => g.commands.length > 0);
-  }, [query, keymap, t]);
+  const groups = useMemo(() => filterCommands(query, keymap, t), [query, keymap, t]);
 
   const customized = Object.keys(keymap).length > 0;
 

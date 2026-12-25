@@ -2,7 +2,9 @@
 // (store/beats.ts) and the export (engine/exporter.ts), and the short reason each
 // problem is told with. Below, the same for the export's own file that could not be
 // written, and ffmpeg's words as the export window can show them.
+import type { SoundCut } from '../../shared/api';
 import type { I18nKey } from '../i18n';
+import type { MediaAsset } from './types';
 
 /** Why a file could not be read: the file is not there, it has no sound, or it cannot be read. */
 export type ReadProblem = 'notFound' | 'noSound' | 'unreadable';
@@ -19,14 +21,72 @@ export const WORKER_STOPPED = 'KadroWorkerStopped';
 /**
  * Sorts a failed read by what ffmpeg, Node or the main process said: no such file
  * (or a path that is not a file of this computer: main/paths.ts
- * KADRO_NOT_LOCAL_FILE), a file with no sound stream (a picture, a video without
+ * KADRO_NOT_LOCAL_FILE; or gone while it was read: main/render.ts KADRO_SOUND_GONE), a file with no sound stream (a picture, a video without
  * sound), anything else (damaged, a format ffmpeg does not know, no permission).
  */
 export function problemOf(text: string): ReadProblem {
   // "spawn …ffmpeg.exe ENOENT" is the missing program, not the missing file.
-  if (/No such file or directory|cannot find the (file|path)|KADRO_NOT_LOCAL_FILE/i.test(text) || (/\bENOENT\b/.test(text) && !/\bspawn\b/i.test(text))) return 'notFound';
+  if (/No such file or directory|cannot find the (file|path)|KADRO_NOT_LOCAL_FILE|KADRO_SOUND_GONE/i.test(text) || (/\bENOENT\b/.test(text) && !/\bspawn\b/i.test(text))) return 'notFound';
   if (/does not contain any stream|matches no streams/i.test(text)) return 'noSound';
   return 'unreadable';
+}
+
+/**
+ * What the main process tells by a code instead of words, for the user to read: the text of a `message` with one of the
+ * codes below, and what the text names; null for any other message. The text is a whole sentence and stands alone.
+ *   KADRO_BAD_CLIP_SPEED, KADRO_BAD_SOUND_SEGMENT   a clip's numbers cannot be right (main/render.ts)
+ *   KADRO_TEMP_NO_SPACE|<folder>|<MB needed>|<MB free>, KADRO_TEMP_UNWRITABLE|<folder>|<reason>
+ *                                                   the temp folder a long mix goes through (main/render.ts tempFailure)
+ */
+export function codedFailure(message: string): { key: I18nKey; params?: Record<string, string> } | null {
+  if (message.includes('KADRO_BAD_CLIP_SPEED')) return { key: 'export.badSpeed' };
+  if (message.includes('KADRO_BAD_SOUND_SEGMENT')) return { key: 'export.badSound' };
+  const full = /KADRO_TEMP_NO_SPACE\|([^|]+)\|(\d+)\|(\d+)/.exec(message);
+  if (full) return { key: 'export.tempNoSpace', params: { dir: full[1], need: full[2], free: full[3] } };
+  const unwritable = /KADRO_TEMP_UNWRITABLE\|([^|]+)/.exec(message);
+  if (unwritable) return { key: 'export.tempUnwritable', params: { dir: unwritable[1] } };
+  return null;
+}
+
+/**
+ * How a clip's decoder stopped in mid-clip, as main/render.ts decoderRead tells it (`message`): 'broke', it crashed or
+ * was ended (KADRO_DECODER_BROKE); 'short', the file is damaged or incomplete and gives no more (KADRO_DECODER_SHORT).
+ * Null for any other message.
+ */
+export function decoderBreak(message: string): 'broke' | 'short' | null {
+  if (message.includes('KADRO_DECODER_BROKE')) return 'broke';
+  return message.includes('KADRO_DECODER_SHORT') ? 'short' : null;
+}
+
+/**
+ * The same for the sound of a clip on a speed curve, laid out before the encoder starts (main/render.ts mixSegments):
+ * the file, and the second of the export at which its reading broke off (KADRO_SOUND_BROKE), or `gone` when it broke
+ * off because the file is no longer there (KADRO_SOUND_GONE). Null for any other message.
+ */
+export function soundBroke(message: string): { path: string; at: number; gone: boolean } | null {
+  const broke = /KADRO_SOUND_BROKE\|([^|]+)\|(\d+(?:\.\d+)?)/.exec(message);
+  if (broke) return { path: broke[1], at: Number(broke[2]), gone: false };
+  const gone = /KADRO_SOUND_GONE\|([^|]+)/.exec(message);
+  return gone ? { path: gone[1], at: 0, gone: true } : null;
+}
+
+/** A file whose reading broke off in the middle of a clip: its name, the first timeline second without it, and what is missing. */
+export interface ReadStop {
+  what: 'picture' | 'sound';
+  name: string;
+  at: number;
+  /** Its decoder crashed or was ended, for no known fault of the file (only the check before export goes on after that). */
+  broke?: boolean;
+}
+
+/** The name of the file at `path` as the Media panel has it. */
+export const fileNameOf = (path: string, media: MediaAsset[]): string => media.find((m) => m.path === path)?.name ?? path.split(/[\\/]/).pop() ?? path;
+
+/** The clips on a speed curve whose sound broke off (`cuts`, in seconds from `start`): each file once, with its first time on the timeline. */
+export function soundStops(cuts: SoundCut[] | undefined, start: number, media: MediaAsset[]): ReadStop[] {
+  const first = new Map<string, number>();
+  for (const c of cuts ?? []) first.set(c.path, Math.min(first.get(c.path) ?? Infinity, start + c.at));
+  return [...first].map(([path, at]) => ({ what: 'sound', name: fileNameOf(path, media), at }));
 }
 
 /**

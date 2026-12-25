@@ -914,9 +914,18 @@ function defaultParams(type: string): Record<string, number> | undefined {
 }
 
 export function applyTransition(clipId: string, type: string): void {
-  const f = findClip(st().project, clipId);
-  if (!f || f.clip.type === 'audio' || f.track.locked) return;
-  updateClip(clipId, (c) => {
+  applyTransitionTo([clipId], type);
+}
+
+/** Gives the transition to each clip that can take one (not a sound clip, not on a locked track), as one undo step. */
+export function applyTransitionTo(clipIds: string[], type: string): void {
+  const p = st().project;
+  const ids = clipIds.filter((id) => {
+    const f = findClip(p, id);
+    return f && f.clip.type !== 'audio' && !f.track.locked;
+  });
+  if (ids.length === 0) return;
+  updateClips(ids, (c) => {
     // A new transition gets the user's default length; replacing one keeps its length.
     if (c.transition.type === 'none' || c.transition.duration <= 0) c.transition.duration = usePrefs.getState().transitionDuration;
     c.transition.type = type;

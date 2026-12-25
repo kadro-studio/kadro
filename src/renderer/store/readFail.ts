@@ -3,7 +3,7 @@
 // console. Its own lines ("[graph_0_in_0_0 @ 0x…] Error applying generic filter options.") mean
 // nothing to the user (AP-beat#3, round 2e). A step that writes a copy (a proxy, a tool) may fail on
 // that copy or in its encoder instead: said as such, not as a damaged file (round 2e review).
-import { PROBLEM_TEXT, problemOf, WORKER_STOPPED, writeProblemOf } from '../core/readProblem';
+import { codedFailure, PROBLEM_TEXT, problemOf, WORKER_STOPPED, writeProblemOf } from '../core/readProblem';
 import { t, type I18nKey } from '../i18n';
 import { en } from '../i18n/en';
 import { ru } from '../i18n/ru';
@@ -26,6 +26,9 @@ const ENCODER = /\bencoder\b|\bencoding\b|InitializeEncoder|EncodeSession|\bnven
 
 /** The short reason of what ffmpeg or the system said (`raw`) when a step that read a file, and may write a copy of it, failed. */
 function reasonKey(raw: string): I18nKey {
+  // The neural noise clean-up's model is not where Kadro was installed (main/media.ts RNNOISE_MISSING): no fault of the file.
+  if (raw.includes('KADRO_RNNOISE_MISSING')) return 'enh.errModelMissing';
+  if (raw.includes('KADRO_RNNOISE_UNRELIABLE')) return 'enh.errUnreliable';
   if (/No space left on device|\bENOSPC\b/i.test(raw)) return 'export.errNoSpace';
   const problem = problemOf(raw);
   // The file read first: ffmpeg could not open or decode it, or found no sound in it; what it then says of its
@@ -42,6 +45,12 @@ function reasonKey(raw: string): I18nKey {
   return PROBLEM_TEXT[problem];
 }
 
+/** That reason in words; for a failure the main process tells by a code, the code's own text and nothing else. */
+function reasonText(raw: string): string {
+  const coded = codedFailure(raw);
+  return coded ? t(coded.key, coded.params) : t(reasonKey(raw));
+}
+
 /**
  * The Media panel's tooltip on «Формат не підтримується» for what ffmpeg said when the file's preview
  * could not be made (its runtime error, kept as ffmpeg said it), worded when shown, as a sentence:
@@ -50,7 +59,7 @@ function reasonKey(raw: string): I18nKey {
  */
 export function failReasonTitle(raw: string): string {
   if ([en, ru, uk].some((d) => raw.includes(d['media.notLocal']))) return t('media.notLocal');
-  const s = t(reasonKey(raw));
+  const s = reasonText(raw);
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
@@ -65,7 +74,7 @@ export function failReasonTitle(raw: string): string {
 export function readFailReason(e: unknown, what: string): string {
   const raw = (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
   console.warn(`Kadro: ${what}: ${raw}`);
-  return t(reasonKey(raw));
+  return reasonText(raw);
 }
 
 /**

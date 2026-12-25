@@ -34,6 +34,7 @@ import type {
   MatteSpec,
   MediaKind,
   MediaProbe,
+  SoundCheckSpec,
   StabilizeOptions,
   StorageKind,
   WorkshopPublish,
@@ -346,6 +347,8 @@ function registerIpc(): void {
     mediaTasks.get(taskId)?.abort();
   });
   ipcMain.handle('media:loudness', (_e, p: string, start: number, duration: number) => media.measureLoudness(p, start, duration));
+  // The pre-export check (batch B, B1b): the export's mix, heard once; media:cancelTask stops it.
+  ipcMain.handle('media:soundCheck', (_e, spec: SoundCheckSpec, taskId: string) => cancellable(taskId, (signal) => render.soundCheck(spec, signal)));
   ipcMain.handle('library:search', (_e, q: LibrarySearch) => library.searchLibrary(q));
   ipcMain.handle('library:download', (e, item: LibraryItem, taskId: string) => library.downloadLibraryItem(item, taskProgress(e, taskId)));
   ipcMain.handle('media:scenes', (_e, p: string, start: number, duration: number, threshold: number) => media.detectScenes(p, start, duration, threshold));

@@ -1,20 +1,24 @@
 // Media analysis: probing, thumbnails, filmstrips, waveforms and playback proxies.
 // Results are cached on disk keyed by file path + size + modification time.
 import { app } from 'electron';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { ffmpegPath, ffprobePath, hwEncoders, run as runBase, tailLog, type RunOptions } from './ffmpeg';
-import { cleanLoad, decoderThreadArgs, encoderThreadArgs } from './load';
+import { applyPriority, cleanLoad, decoderThreadArgs, encoderThreadArgs } from './load';
 import { withJobSlot } from './jobSlots';
 import type { LoadPriority, LoadSpec } from '../shared/api';
 // Every path from the renderer goes through localInput first: ffmpeg opens addresses as well as files.
 import { localInput } from './paths';
-import { renameRetrying } from './fsretry';
-import { LATE_SOUND, soundLead, soundSeek } from './timewarp';
+import { renameRetrying, whileHeld } from './fsretry';
+import { CLOCK_CONTAINER, LATE_SOUND, pictureSeek, soundLead, soundSeek } from './timewarp';
+import { parseLoudnorm } from './loudness';
 import { smoothCopySpan, usableLength } from '../shared/smoothCopy';
 import { needsIndexedCopy, WEBM_CODECS } from '../shared/liveMedia';
 import {
+  SEEK_BY_CLOCK,
   WAVEFORM_RATE,
   type DenoiseOptions,
   type FilmstripInfo,
@@ -72,11 +76,23 @@ interface FfStream {
   avg_frame_rate?: string;
   r_frame_rate?: string;
   duration?: string;
+  start_time?: string;
   tags?: Record<string, string>;
   color_space?: string;
   pix_fmt?: string;
   disposition?: Record<string, number>;
   side_data_list?: { rotation?: number }[];
+}
+
+/**
+ * The second of the clock of a file of SEEK_BY_CLOCK at which the preview's copy of it begins (MediaProbe.startTime): the
+ * start of its first picture or first sound track, whichever comes first, as ffmpeg counts a transport or program stream
+ * from the tracks it reads. Not the file's own start, which may be that of a track nobody hears or sees (a second
+ * language, another program). An .flv is counted from the file's start.
+ */
+function clockStart(format: { format_name?: string; start_time?: string } | undefined, v?: FfStream, a?: FfStream): number {
+  const own = [v, a].map((s) => parseFloat(s?.start_time ?? '')).filter(Number.isFinite);
+  return format?.format_name === 'flv' || !own.length ? parseFloat(format?.start_time ?? '') : Math.min(...own);
 }
 
 export async function probe(file: string): Promise<MediaProbe> {
@@ -86,7 +102,7 @@ export async function probe(file: string): Promise<MediaProbe> {
   if (r.code !== 0) throw new Error(tailLog(r.stderr) || 'ffprobe failed');
   const info = JSON.parse(r.stdout.toString()) as {
     streams?: FfStream[];
-    format?: { duration?: string; format_name?: string };
+    format?: { duration?: string; format_name?: string; start_time?: string };
   };
   const streams = info.streams ?? [];
   const ext = path.extname(file).toLowerCase();
@@ -110,6 +126,8 @@ export async function probe(file: string): Promise<MediaProbe> {
 
   let fps = parseRate(v?.avg_frame_rate) || parseRate(v?.r_frame_rate);
   if (!Number.isFinite(fps) || fps <= 0 || fps > 240) fps = 30;
+  // Told only for the files whose picture is found by it (pictureSeek).
+  const startTime = SEEK_BY_CLOCK.test(file) && CLOCK_CONTAINER.test(info.format?.format_name ?? '') ? clockStart(info.format, v, a) : NaN;
 
   return {
     path: file,
@@ -127,6 +145,7 @@ export async function probe(file: string): Promise<MediaProbe> {
     size: st.size,
     colorSpace: v?.color_space && v.color_space !== 'unknown' ? v.color_space : null,
     hasAlpha: kind === 'video' && (v?.tags?.alpha_mode === '1' || v?.tags?.ALPHA_MODE === '1' || /^(yuva|rgba|argb|bgra|abgr)/.test(v?.pix_fmt ?? '')),
+    ...(Number.isFinite(startTime) ? { startTime } : {}),
   };
 }
 
@@ -465,13 +484,18 @@ export async function seesThrough(file: string): Promise<boolean> {
  * ffmpeg's own matrix, tags, no VP9 alpha) are not used again; the projects that hold one keep it.
  * The still is the first frame from `time` on; when none starts there (`time` falls inside the last
  * frame of a GIF or a slow video, or just past the end), it is the last frame before `time`.
+ * In transport and program streams (and the head of an .flv) it is found by the file's time stamps, as
+ * the export finds it (pictureSeek); their stills have a name of their own ('…s.png'), as those made
+ * before show the next key frame's picture.
  */
 export async function extractFrame(file: string, time: number): Promise<string> {
   localInput(file);
-  const out = await cachePath(file, `.frame${Math.round(time * 1000)}c.png`);
+  const looked = SEEK_BY_CLOCK.test(file) ? await probe(file).catch(() => null) : undefined;
+  const byClock = looked?.startTime === undefined ? null : pictureSeek(file, Math.max(0, time), { start: looked.startTime, frame: 1 / looked.fps });
+  const out = await cachePath(file, `.frame${Math.round(time * 1000)}${byClock ? 's' : 'c'}.png`);
   if (exists(out)) return out;
   // A file ffprobe cannot read gets ffmpeg's own conversion, as before.
-  const info = await probe(file).catch(() => null);
+  const info = looked === undefined ? await probe(file).catch(() => null) : looked;
   const convert = info
     ? [
         `scale=in_color_matrix=${appMatrix(info)}:out_range=pc:flags=accurate_rnd+full_chroma_int`,
@@ -481,6 +505,17 @@ export async function extractFrame(file: string, time: number): Promise<string> 
     : [];
   const tmp = `${out}.part.png`;
   const head = ['-hide_banner', '-loglevel', 'error', '-y', ...alphaDecoder(info)];
+  if (byClock) {
+    const still = (seek: string[], pick: string, ...out: string[]) =>
+      run(ffmpegPath(), [...head, ...seek, '-i', file, '-map', '0:v:0', '-vf', [pick, 'setpts=PTS-STARTPTS', ...convert].join(','), ...out, tmp]);
+    let r = await still(byClock.seek, byClock.trim, '-frames:v', '1');
+    // No frame from `time` on: the last one before it. Each frame looked at is written as a full-size PNG, so the last
+    // 2 s are tried first, and all that the jump reads (12 s: minutes in 4K) only when they hold none.
+    const near = r.code === 0 && !exists(tmp) ? pictureSeek(file, Math.max(0, time - 2), { start: looked!.startTime!, frame: 1 / looked!.fps }) : null;
+    if (near) r = await still(near.seek, near.trim, '-update', '1');
+    if (r.code === 0 && !exists(tmp)) r = await still(byClock.seek, 'null', '-update', '1');
+    return finishOutput(tmp, out, r, 'Frame extraction');
+  }
   let r = await run(ffmpegPath(), [...head, '-ss', time.toFixed(6), '-i', file, '-frames:v', '1', ...(convert.length ? ['-vf', convert.join(',')] : []), tmp]);
   if (r.code === 0 && !exists(tmp)) {
     // ffmpeg found no frame from `time` on (and says nothing): the frames of the last 2 s before it are
@@ -804,6 +839,462 @@ export async function slowMotion(
 const MP4_VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'mpeg4']);
 /** Seconds afftdn hands its sound out late (the same at every sample rate). */
 const AFFTDN_DELAY = 0.025;
+/** Seconds arnndn hands its sound out late: one 480-sample frame at its 48 kHz (measured with impulses). */
+const ARNNDN_DELAY = 0.01;
+/**
+ * Seconds of silence put before the sound for arnndn. It does not prevent arnndn's fault (neuralAttempt; measured
+ * with 0, 0.1 and 1 s), but every good copy made so far has it: with it a good copy is the same bytes as before.
+ */
+const ARNNDN_PREROLL = 0.1;
+/** arnndn's sample rate, the samples in one of its frames, and where the cleaned sound starts in its output. */
+const ARNNDN_RATE = 48000;
+const ARNNDN_FRAME = 480;
+const ARNNDN_CUT = Math.round((ARNNDN_PREROLL + ARNNDN_DELAY) * ARNNDN_RATE);
+/** The bundled RNNoise model: Xiph's original (BSD 3-Clause), see rnnoise/README.md. */
+const RNNOISE_MODEL = 'std.rnnn';
+
+/**
+ * Starts the message of the error denoise gives when the model's file is not there (or is empty), followed by its
+ * path. The renderer shows a translated text for it (store/readFail.ts reasonKey): keep the same text there.
+ */
+export const RNNOISE_MISSING = 'KADRO_RNNOISE_MISSING';
+/**
+ * Starts the message of the error denoise gives when none of its attempts at a neural copy came out proved clean
+ * (neuralCopy): no copy is left then. Not the file's fault, and a later try may work.
+ */
+export const RNNOISE_UNRELIABLE = 'KADRO_RNNOISE_UNRELIABLE';
+
+/** The part of the progress bar that the neural method's first pass (samplesAt48k) takes; the copy takes the rest. */
+const RNNOISE_COUNT_SHARE = 0.1;
+/** Where the bar stands when the first attempt at the neural copy has passed all its sound; a later one takes half of what is left. */
+const RNNOISE_FIRST_END = 0.9;
+/**
+ * Attempts at one neural copy. About 1 attempt in 80 is faulty here (neuralAttempt), each on its own: a second one
+ * is then needed, and all eight fail once in 10^15 copies. Where arnndn fails half the time (seen in other commands,
+ * not in this one) it is 1 copy in 256, told as an error.
+ */
+const RNNOISE_TRIES = 8;
+/** The canary (neuralAttempt): 4 s of noise after the sound; its last second but 0.1 s is measured. */
+const CANARY_LEN = 4 * ARNNDN_RATE;
+const CANARY_FROM = 3 * ARNNDN_RATE;
+const CANARY_SPAN = 0.9 * ARNNDN_RATE;
+/** A canary less than this far (dB) from what a stuck network gives marks the attempt faulty: −120 measured stuck, −0.1 working. */
+const CANARY_STUCK_DB = -60;
+
+/** The RNNoise model's folder: next to the program when installed, in the project while developing (as the mods catalog). */
+function rnnoiseDir(): string {
+  return app.isPackaged ? path.join(process.resourcesPath, 'rnnoise') : path.join(app.getAppPath(), 'rnnoise');
+}
+
+/**
+ * Samples of a file's first sound stream after `lead`, at 48 kHz, read as the copy reads it (a decode-only pass: quick
+ * for a short file, but it reads the whole sound, so it reports its progress as the first RNNOISE_COUNT_SHARE of the bar).
+ */
+async function samplesAt48k(run: ReturnType<typeof runWith>, file: string, lead: string, duration: number, onProgress: (p: number) => void, signal?: AbortSignal): Promise<number> {
+  const af = `${lead},aresample=48000,astats=measure_perchannel=none:measure_overall=Number_of_samples`;
+  const r = await run(
+    ffmpegPath(),
+    ['-hide_banner', '-nostats', ...soundSeek(file, 0), '-i', file, '-map', '0:a:0', '-af', af, '-progress', 'pipe:1', '-f', 'null', '-'],
+    { onStdout: progressReader(duration, onProgress, 0, RNNOISE_COUNT_SHARE), signal },
+  );
+  const n = Number(/Number of samples:\s*(\d+)/.exec(r.stderr)?.[1]);
+  if (r.code !== 0 || !(n > 0)) throw new Error(tailLog(r.stderr) || 'Noise reduction: the sound could not be read');
+  // The pass is done, however little of it was reported (a short file is read before ffmpeg's second report).
+  onProgress(RNNOISE_COUNT_SHARE);
+  return n;
+}
+
+let canary: Float32Array | null = null;
+/**
+ * The canary: noise up to 16 kHz at −45 dBFS, the same on every run (xorshift white noise through an 8th-order
+ * Butterworth low-pass). Of the bands and levels tried, a working network leaves this one alone the least, whatever
+ * sound came before it; under −65 dBFS arnndn takes a frame for silence and does not run its network on it.
+ */
+function rnnoiseCanary(): Float32Array {
+  if (canary) return canary;
+  const x = new Float64Array(CANARY_LEN);
+  let s = 0x9e3779b9;
+  for (let i = 0; i < x.length; i++) {
+    s ^= s << 13;
+    s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    s >>>= 0;
+    x[i] = s / 2147483648 - 1;
+  }
+  for (let k = 0; k < 4; k++) {
+    const q = 1 / (2 * Math.cos((Math.PI * (2 * k + 1)) / 16));
+    const w = (2 * Math.PI * 16000) / ARNNDN_RATE;
+    const alpha = Math.sin(w) / (2 * q);
+    const a0 = 1 + alpha;
+    const b0 = (1 - Math.cos(w)) / 2 / a0;
+    const b1 = (1 - Math.cos(w)) / a0;
+    const a1 = (-2 * Math.cos(w)) / a0;
+    const a2 = (1 - alpha) / a0;
+    let x1 = 0;
+    let x2 = 0;
+    let y1 = 0;
+    let y2 = 0;
+    for (let i = 0; i < x.length; i++) {
+      const v = b0 * x[i] + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+      x2 = x1;
+      x1 = x[i];
+      y2 = y1;
+      y1 = v;
+      x[i] = v;
+    }
+  }
+  let e = 0;
+  for (let i = CANARY_FROM; i < x.length; i++) e += x[i] * x[i];
+  const gain = 10 ** (-45 / 20) / Math.sqrt(e / (x.length - CANARY_FROM));
+  canary = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) canary[i] = x[i] * gain;
+  return canary;
+}
+
+let canaryTaps: Float64Array | null = null;
+/**
+ * What the canary's two sounds are compared through: a 15 kHz low-pass (Blackman, 255 taps; arnndn passes nothing over
+ * 20 kHz) with a first difference folded in (arnndn's high-pass, kept in single floats, hums at its 15 Hz by −70 dB).
+ */
+function canaryFilter(): Float64Array {
+  if (canaryTaps) return canaryTaps;
+  const n = 255;
+  const fc = 15000 / ARNNDN_RATE;
+  const h = new Float64Array(n + 1);
+  for (let k = 0; k < n; k++) {
+    const m = k - (n - 1) / 2;
+    const window = 0.42 - 0.5 * Math.cos((2 * Math.PI * k) / (n - 1)) + 0.08 * Math.cos((4 * Math.PI * k) / (n - 1));
+    h[k] = (m === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * m) / (Math.PI * m)) * window;
+  }
+  canaryTaps = new Float64Array(n + 1);
+  for (let k = 0; k <= n; k++) canaryTaps[k] = h[k] - (k ? h[k - 1] : 0);
+  return canaryTaps;
+}
+
+/**
+ * How far, in dB and per channel, arnndn's output for the canary is from what its network gives when its state is NaN
+ * (every band gain 1): `mix` × the canary through arnndn's own high-pass + (1 − mix) × the canary, one frame late.
+ * Measured against that high-passed part, so the strength does not change it: about −120 for a stuck network, about 0
+ * for a working one. `tail` is arnndn's output from the canary's first sample on, the channels interleaved.
+ */
+function canaryDistance(tail: Float32Array, channels: number, mix: string): number[] {
+  const c = rnnoiseCanary();
+  const taps = canaryFilter();
+  const fr = Math.fround;
+  // arnndn's high-pass and mix, step for step in single floats (af_arnndn.c: biquad, frame_synthesis)
+  const a0 = fr(-1.99599);
+  const a1 = fr(0.996);
+  const wet = fr(parseFloat(mix));
+  const dry = fr(1 - wet);
+  const from = CANARY_FROM - taps.length;
+  const n = CANARY_SPAN + taps.length;
+  const passed = new Float64Array(n);
+  const kept = new Float64Array(n);
+  let m0 = 0;
+  let m1 = 0;
+  for (let i = 0; i < from + n; i++) {
+    const xi = fr(c[i] * 32768);
+    const yi = fr(xi + m0);
+    m0 = fr(m1 + fr(fr(-2 * xi) - fr(a0 * yi)));
+    m1 = fr(xi - fr(a1 * yi));
+    if (i >= from) {
+      passed[i - from] = fr(fr(yi / 32768) * wet);
+      kept[i - from] = fr(c[i] * dry);
+    }
+  }
+  const distance: number[] = [];
+  for (let ch = 0; ch < channels; ch++) {
+    let differs = 0;
+    let level = 0;
+    // every 8th sample is plenty for a level
+    for (let i = 0; i + taps.length <= n; i += 8) {
+      let d = 0;
+      let p = 0;
+      for (let j = 0; j < taps.length; j++) {
+        const stuck = passed[i + j];
+        d += taps[j] * (tail[(from + i + j + ARNNDN_FRAME) * channels + ch] - (stuck + kept[i + j]));
+        p += taps[j] * stuck;
+      }
+      differs += d * d;
+      level += p * p;
+    }
+    distance.push(10 * Math.log10(differs / level + 1e-30));
+  }
+  return distance;
+}
+
+/**
+ * The channel count of a float WAV stream at 48 kHz and where its samples start, from the stream's first bytes; null
+ * while they are not all there. (ffmpeg writes the sizes it does not know yet as 0xFFFFFFFF and reads them so.)
+ */
+function wavHead(b: Buffer): { data: number; channels: number } | null {
+  if (b.length < 12) return null;
+  if (b.toString('latin1', 0, 4) !== 'RIFF' || b.toString('latin1', 8, 12) !== 'WAVE') throw new Error('Noise reduction: the sound could not be read');
+  let at = 12;
+  let channels = 0;
+  while (at + 8 <= b.length) {
+    const id = b.toString('latin1', at, at + 4);
+    const size = b.readUInt32LE(at + 4);
+    if (id === 'data') {
+      if (!channels) throw new Error('Noise reduction: the sound could not be read');
+      return { data: at + 8, channels };
+    }
+    if (id === 'fmt ') {
+      if (at + 24 > b.length) return null;
+      const tag = b.readUInt16LE(at + 8);
+      channels = b.readUInt16LE(at + 10);
+      // float samples (3, or 0xFFFE with the layout's speakers), 32 bits, arnndn's rate
+      if ((tag !== 3 && tag !== 0xfffe) || b.readUInt32LE(at + 12) !== ARNNDN_RATE || b.readUInt16LE(at + 22) !== 32 || !channels) {
+        throw new Error('Noise reduction: the sound could not be read');
+      }
+    }
+    at += 8 + size + (size & 1);
+  }
+  return null;
+}
+
+interface NeuralJob {
+  file: string;
+  /** The part file the attempt writes. */
+  tmp: string;
+  /** The filter that puts the sound in its place (denoise). */
+  lead: string;
+  /** The sound's length at 48 kHz (samplesAt48k). */
+  samples: number;
+  mix: string;
+  video: boolean;
+  ext: string;
+  /** The model's folder. */
+  models: string;
+  priority?: LoadPriority;
+  signal?: AbortSignal;
+}
+
+/**
+ * One attempt at the neural copy; resolves true when the copy in `tmp` is proved clean, false when it is not (the
+ * canary came out as from a stuck network). Why it is made this way:
+ *
+ * FFmpeg 6.1.1's arnndn reads two floats of its stack that it never set (its dct() takes 24 values from arrays of 22).
+ * When those bytes happen to read as NaN or Inf, the network's state turns NaN and stays NaN to the end of the stream:
+ * every band gain is then 1 and the sound passes uncleaned from some 10 ms frame on, to the last sample, in that
+ * channel. It happens at random, about once in 80 runs of this command (half the runs of others), under load or not,
+ * and no option, lead or filter around arnndn prevents it (B3 design note, 2026-12-24). So each attempt carries its
+ * own proof. Three ffmpeg run at once, joined through this process:
+ *  1. decodes the sound as the single command did (the lead, the silence first, the 10 ms after) to 48 kHz floats;
+ *  2. runs arnndn and nothing else, the same for every kind of file. It is handed the sound, zeros up to a whole
+ *     frame (as arnndn itself pads its last one) and the canary;
+ *  3. encodes the cleaned samples of the sound, `samples` of them from ARNNDN_CUT on, next to the copied picture.
+ * A state that turned NaN cannot turn back, so a network that still worked on the canary worked on all the sound
+ * before it. The cleaned sound is the single command's, sample for sample, and the file is the same bytes (but for
+ * two packet times of a Vorbis source and a WebM's own random id).
+ */
+function neuralAttempt(job: NeuralJob, onPart: (part: number) => void): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    if (job.signal?.aborted) {
+      reject(new Error('Cancelled'));
+      return;
+    }
+    const { file, samples, mix } = job;
+    const quiet = ['-hide_banner', '-loglevel', 'error'];
+    const one = ['-threads', '1'];
+    const decode = [
+      ...quiet, '-nostdin', ...soundSeek(file, 0), ...one, '-i', file, '-map', '0:a:0', '-vn', '-map_metadata', '-1',
+      '-af', `${job.lead},adelay=delays=${ARNNDN_PREROLL * 1000}:all=1,apad=pad_dur=${ARNNDN_DELAY},aformat=sample_fmts=fltp:sample_rates=${ARNNDN_RATE}`,
+      '-c:a', 'pcm_f32le', '-f', 'wav', 'pipe:1',
+    ];
+    // The model is opened by bare name from its folder (the working directory): a Windows path would need escaping
+    // in the filter. `mix` keeps 10^(-nr/20) of the original sound under the cleaned one.
+    const clean = [...quiet, '-filter_threads', '1', '-f', 'wav', '-i', 'pipe:0', '-af', `arnndn=m=${RNNOISE_MODEL}:mix=${mix}`, '-f', 'f32le', 'pipe:1'];
+    // The file is the first input here too: its tags and chapters go to the copy as before, and the sound stream's
+    // own tags are asked for by name (the piped sound has none; `encoder=` drops the source encoder's name, as before).
+    const encode = [...quiet, '-y', '-nostdin', ...one, '-i', file, ...one, '-f', 'wav', '-i', 'pipe:0'];
+    if (job.video) encode.push('-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-map_metadata:s:v:0', '0:s:v:0');
+    else encode.push('-map', '1:a:0', '-vn');
+    encode.push('-map_metadata:s:a:0', '0:s:a:0', '-metadata:s:a:0', 'encoder=', ...(job.ext === '.webm' ? ['-c:a', 'libopus'] : ['-c:a', 'aac']), '-b:a', '192k');
+    if (job.ext !== '.mkv' && job.ext !== '.webm') encode.push('-movflags', '+faststart');
+    encode.push(...one, job.tmp);
+
+    const stages: ChildProcess[] = [];
+    const logs = ['', '', ''];
+    const codes: (number | null | undefined)[] = [undefined, undefined, undefined];
+    const logOpen = [true, true, true];
+    let cause: Error | null = null;
+    let cleanedEnd = false;
+    let settled = false;
+    /** The first thing that went wrong ends the attempt: every ffmpeg is stopped, and the attempt fails once all are gone. */
+    const fail = (e: Error): void => {
+      cause ??= e;
+      for (const p of stages) p.kill();
+    };
+    const onAbort = (): void => fail(new Error('Cancelled'));
+    let channels = 0;
+    let fed = 0;
+    let padded = 0;
+    let got = 0;
+    const tail: Buffer[] = [];
+    const finish = (): void => {
+      if (settled || codes.includes(undefined) || logOpen.includes(true) || !(cleanedEnd || cause)) return;
+      settled = true;
+      job.signal?.removeEventListener('abort', onAbort);
+      if (cause) {
+        for (const p of stages) {
+          p.stdin?.destroy();
+          p.stdout?.destroy();
+        }
+        reject(cause);
+        return;
+      }
+      if (got !== (padded + CANARY_LEN) * 4 * channels) {
+        reject(new Error('Noise reduction failed'));
+        return;
+      }
+      const bytes = Buffer.concat(tail);
+      const floats = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+      resolve(canaryDistance(floats, channels, mix).every((d) => d > CANARY_STUCK_DB));
+    };
+    try {
+      for (const [args, cwd] of [[decode, undefined], [clean, job.models], [encode, undefined]] as const) {
+        const p = spawn(ffmpegPath(), [...args], { windowsHide: true, cwd, stdio: [stages.length ? 'pipe' : 'ignore', stages.length < 2 ? 'pipe' : 'ignore', 'pipe'] });
+        applyPriority(p, job.priority);
+        stages.push(p);
+      }
+    } catch (e) {
+      for (const p of stages) p.kill();
+      reject(e);
+      return;
+    }
+    const [reader, cleaner, writer] = stages;
+    stages.forEach((p, i) => {
+      p.stderr?.on('data', (d: Buffer) => {
+        logs[i] = (logs[i] + d.toString()).slice(-8000);
+      });
+      p.stderr?.on('close', () => {
+        logOpen[i] = false;
+        finish();
+      });
+      p.on('error', (e) => {
+        // not started: no exit follows
+        codes[i] ??= -1;
+        logOpen[i] = false;
+        fail(e);
+        finish();
+      });
+      p.on('exit', (code) => {
+        codes[i] = code;
+        // A stopped ffmpeg ends with code null; one that failed says why. The encoder may not end before its sound does.
+        if (code !== 0 || (i === 2 && !writer.stdin?.writableEnded)) fail(new Error(tailLog(logs[i]) || 'Noise reduction failed'));
+        finish();
+      });
+    });
+    // A pipe whose reader is gone: the reader's exit code tells it.
+    for (const s of [reader.stdout, cleaner.stdin, cleaner.stdout, writer.stdin]) s?.on('error', () => undefined);
+    job.signal?.addEventListener('abort', onAbort, { once: true });
+    if (job.signal?.aborted) onAbort();
+
+    /** Hands a chunk on; the source waits while the target is full (not after its last chunk: no 'drain' follows end()). */
+    const pass = (from: Readable, to: Writable, chunk: Buffer, last = false): void => {
+      const ok = to.write(chunk);
+      if (last) to.end();
+      else if (!ok) {
+        from.pause();
+        to.once('drain', () => from.resume());
+      }
+    };
+    // 1 → 2: the WAV head (to the encoder too), the sound, then zeros up to a whole frame and the canary.
+    let head = Buffer.alloc(0);
+    reader.stdout!.on('data', (chunk: Buffer) => {
+      let d = chunk;
+      if (!channels) {
+        head = Buffer.concat([head, d]);
+        let h: ReturnType<typeof wavHead>;
+        try {
+          h = wavHead(head);
+          if (!h && head.length > 1 << 20) throw new Error('Noise reduction: the sound could not be read');
+        } catch (e) {
+          fail(e as Error);
+          return;
+        }
+        if (!h) return;
+        channels = h.channels;
+        cleaner.stdin!.write(head.subarray(0, h.data));
+        writer.stdin!.write(head.subarray(0, h.data));
+        d = head.subarray(h.data);
+        head = Buffer.alloc(0);
+        if (!d.length) return;
+      }
+      fed += d.length;
+      pass(reader.stdout!, cleaner.stdin!, d);
+    });
+    reader.stdout!.on('end', () => {
+      if (cause) return;
+      if (!channels || fed % (4 * channels)) {
+        fail(new Error(tailLog(logs[0]) || 'Noise reduction: the sound could not be read'));
+        return;
+      }
+      const have = fed / (4 * channels);
+      padded = Math.ceil(Math.max(have, ARNNDN_CUT + samples) / ARNNDN_FRAME) * ARNNDN_FRAME;
+      const c = rnnoiseCanary();
+      const all = new Float32Array(c.length * channels);
+      for (let i = 0; i < c.length; i++) for (let ch = 0; ch < channels; ch++) all[i * channels + ch] = c[i];
+      cleaner.stdin!.write(Buffer.alloc((padded - have) * 4 * channels));
+      cleaner.stdin!.end(Buffer.from(all.buffer));
+    });
+    // 2 → 3: the samples from ARNNDN_CUT on, `samples` of them, go to the encoder; the canary's are kept for the test.
+    let reported = 0;
+    cleaner.stdout!.on('data', (d: Buffer) => {
+      const a = ARNNDN_CUT * 4 * channels;
+      const b = (ARNNDN_CUT + samples) * 4 * channels;
+      const at = got;
+      got += d.length;
+      if (at < b && got > a) {
+        pass(cleaner.stdout!, writer.stdin!, d.subarray(Math.max(0, a - at), Math.min(d.length, b - at)), got >= b);
+        const now = Date.now();
+        if (now - reported >= 200) {
+          reported = now;
+          onPart(Math.min(0.999, (got - a) / (b - a)));
+        }
+      }
+      // arnndn gives nothing of the canary before it has read it, and `padded` is known by then
+      const canaryAt = padded * 4 * channels;
+      if (padded && got > canaryAt) tail.push(d.subarray(Math.max(0, canaryAt - at)));
+    });
+    cleaner.stdout!.on('end', () => {
+      cleanedEnd = true;
+      if (!writer.stdin!.writableEnded) writer.stdin!.end();
+      finish();
+    });
+  });
+}
+
+/**
+ * The neural copy of `job.file` at `out`: attempts (neuralAttempt) until one is proved clean, which alone is renamed
+ * into the cache. A faulty attempt's file is deleted; after RNNOISE_TRIES of them the call fails with RNNOISE_UNRELIABLE
+ * and leaves nothing. The bar goes on from where it stands in every attempt, and never back.
+ */
+async function neuralCopy(job: NeuralJob, out: string, onProgress: (p: number) => void): Promise<void> {
+  const drop = (): Promise<void> => whileHeld(() => fs.promises.unlink(job.tmp)).catch(() => undefined);
+  let from = RNNOISE_COUNT_SHARE;
+  for (let attempt = 0; attempt < RNNOISE_TRIES; attempt++) {
+    const span = attempt === 0 ? RNNOISE_FIRST_END - from : (1 - from) / 2;
+    let clean: boolean;
+    try {
+      clean = await neuralAttempt(job, (part) => onProgress(from + span * part));
+    } catch (e) {
+      await drop();
+      throw e;
+    }
+    if (clean) {
+      if (!exists(job.tmp)) throw new Error('Noise reduction failed');
+      await renameRetrying(job.tmp, out);
+      return;
+    }
+    await drop();
+    from += span;
+    onProgress(from);
+  }
+  throw new Error(`${RNNOISE_UNRELIABLE}: the neural clean-up could not be verified in ${RNNOISE_TRIES} attempts`);
+}
 
 /**
  * Copy of a file with background noise removed from its audio. The video stream
@@ -815,35 +1306,51 @@ const AFFTDN_DELAY = 0.025;
  * WebM (Opus sound), the one container that keeps its alpha, and a QuickTime
  * picture (ProRes, QuickTime Animation) into a QuickTime file. Copies made before
  * ('.dn<nr>[v].<ext>': sound 25 ms late, a transparent VP9 made opaque) are not
- * used again. Aborting `signal` stops ffmpeg: the call then fails and leaves no file.
+ * used again. The neural method (RNNoise) gets copies of its own ('.rnn<nr>-std.<ext>'): the sound is cleaned by
+ * arnndn with the bundled model, cut to its own length (arnndn rounds up to whole frames) and kept in place (the
+ * silence put first goes with arnndn's delay), and only a copy proved clean is kept (neuralCopy).
+ * Aborting `signal` stops ffmpeg: the call then fails and leaves no file.
  */
 export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p: number) => void, signal?: AbortSignal, load?: LoadSpec): Promise<string> {
   localInput(file);
-  const run = runWith(cleanLoad(load)?.priority);
+  const priority = cleanLoad(load)?.priority;
+  const run = runWith(priority);
   const info = await probe(file);
   const strength = Math.max(0, Math.min(100, opts.strength));
   const nr = Math.round(6 + strength * 0.3);
-  const filters = [`afftdn=nr=${nr}:nf=-50:tn=1`];
-  if (opts.voice) filters.unshift('highpass=f=80', 'lowpass=f=14000');
+  const neural = opts.method === 'neural';
+  // The neural method has no filters here but the lead: arnndn runs in an ffmpeg of its own (neuralAttempt).
+  const filters = neural ? [] : [`afftdn=nr=${nr}:nf=-50:tn=1`];
+  if (opts.voice && !neural) filters.unshift('highpass=f=80', 'lowpass=f=14000');
   // Sound that starts later in the file than its picture (soundLead) keeps its place: as the export lays
   // such a clip out, aresample fills the time up to the first sample with silence (first_pts), and the
   // copy's sound then starts with the file. Sound that starts with the file starts at its first sample,
   // wherever the file puts it (an Opus WebM a few ms before its picture). The cut is then exactly
-  // afftdn's delay.
+  // afftdn's delay (arnndn's cut is ARNNDN_CUT).
   const late = (await soundLead(file)) > LATE_SOUND;
   filters.unshift(late ? 'aresample=async=1:first_pts=0' : 'asetpts=PTS-STARTPTS');
-  filters.push(`atrim=start=${AFFTDN_DELAY}`, 'asetpts=PTS-STARTPTS', `apad=pad_dur=${AFFTDN_DELAY}`);
+  if (!neural) filters.push(`atrim=start=${AFFTDN_DELAY}`, 'asetpts=PTS-STARTPTS', `apad=pad_dur=${AFFTDN_DELAY}`);
   const video = info.kind === 'video';
   const alphaWebm = video && info.hasAlpha && (info.videoCodec === 'vp9' || info.videoCodec === 'vp8');
   // A QuickTime picture (ProRes, QuickTime Animation) stays in a QuickTime file: Matroska cannot hold
   // QuickTime Animation (its copy would not decode).
   const quickTime = /(^|,)mov(,|$)/.test(info.container);
   const ext = !video ? '.m4a' : alphaWebm ? '.webm' : MP4_VIDEO.has(info.videoCodec ?? '') ? '.mp4' : quickTime ? '.mov' : '.mkv';
-  const out = await cachePath(file, `.dn${nr}${opts.voice ? 'v' : ''}s${ext}`);
+  const out = await cachePath(file, neural ? `.rnn${nr}-${path.parse(RNNOISE_MODEL).name}${ext}` : `.dn${nr}${opts.voice ? 'v' : ''}s${ext}`);
   if (exists(out)) return out;
+  const models = neural ? rnnoiseDir() : null;
+  if (models && !exists(path.join(models, RNNOISE_MODEL))) throw new Error(`${RNNOISE_MISSING}: ${path.join(models, RNNOISE_MODEL)}`);
   // Waits for its turn (Settings → Performance); Cancel takes it out of the queue.
   return withJobSlot(async () => {
     const tmp = `${out}.part${ext}`;
+    if (models) {
+      // The neural method: the sound's length first (the first tenth of the bar), then the copy, attempt by attempt.
+      const samples = await samplesAt48k(run, file, filters[0], info.duration, onProgress, signal);
+      const mix = (1 - 10 ** (-nr / 20)).toFixed(4);
+      await neuralCopy({ file, tmp, lead: filters[0], samples, mix, video, ext, models, priority, signal }, out, onProgress);
+      onProgress(1);
+      return out;
+    }
     // The sound comes from an input of its own, opened as the export opens a clip's sound: next to a copied
     // picture ffmpeg would keep the AAC priming of a Matroska file at its start (21 ms late).
     const args = ['-hide_banner', '-loglevel', 'error', '-y'];
@@ -888,15 +1395,9 @@ export async function measureLoudness(file: string, start: number, duration: num
     '-ss', Math.max(0, start).toFixed(6), '-t', Math.max(0.05, duration).toFixed(6), '-i', file,
     '-vn', '-af', 'loudnorm=print_format=json', '-f', 'null', '-',
   ]);
-  const json = r.stderr.slice(r.stderr.lastIndexOf('{'));
-  try {
-    const data = JSON.parse(json.slice(0, json.indexOf('}') + 1)) as { input_i: string; input_tp: string };
-    const lufs = Number(data.input_i);
-    const peak = Number(data.input_tp);
-    return { lufs: Number.isFinite(lufs) ? lufs : -Infinity, peak: Number.isFinite(peak) ? peak : -Infinity };
-  } catch {
-    throw new Error(tailLog(r.stderr) || 'Loudness analysis failed');
-  }
+  const loudness = parseLoudnorm(r.stderr);
+  if (!loudness) throw new Error(tailLog(r.stderr) || 'Loudness analysis failed');
+  return loudness;
 }
 
 /** Proxies being made, by their file: a second request for one joins the job making it (and hears its progress). */

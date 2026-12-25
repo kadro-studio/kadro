@@ -22,6 +22,8 @@ import { initUpdates } from './store/updates';
 import { UpdateBanner } from './components/UpdateBanner';
 import { TourOverlay } from './components/Onboarding';
 import { ContextMenuHost } from './ui/ContextMenu';
+import { CommandPalette } from './components/CommandPalette';
+import { SafeZones } from './components/SafeZones';
 
 interface Layout {
   left: number;
@@ -254,6 +256,8 @@ export function App() {
         </div>
       </div>
       <Dialogs />
+      <CommandPalette />
+      <SafeZones />
       <ContextMenuHost />
       <PromptHost />
       <TooltipHost />

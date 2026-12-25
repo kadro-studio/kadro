@@ -566,8 +566,8 @@ export const ClipView = memo(function ClipView(p: ClipViewProps) {
         {(ramp || hasCurve(clip)) && (
           // The speed line keeps to the body, under the band of beat ticks when there is one: in the
           // band it ran through the yellow ticks of the bars, in the label row through the name. A low
-          // track leaves little room under the band (none at 34 px, 36 px selected); the badge in the
-          // name row still shows the curve.
+          // track leaves little room under the band (a music clip: 4 px at 34 px, none at 30 px, the
+          // lowest); the badge in the name row shows the curve too.
           <div className={ticks ? 'clip-speed-area below-beats' : 'clip-speed-area'}>
             {ramp && (
               <div

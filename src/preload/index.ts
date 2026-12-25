@@ -30,6 +30,7 @@ const api: VrApi = {
   slowMotion: (p, start, duration, factor, mode, taskId, load) => ipcRenderer.invoke('media:slowMotion', p, start, duration, factor, mode, taskId, ...withLoad(load)),
   cancelTask: (taskId) => ipcRenderer.invoke('media:cancelTask', taskId),
   measureLoudness: (p, start, duration) => ipcRenderer.invoke('media:loudness', p, start, duration),
+  soundCheck: (spec, taskId) => ipcRenderer.invoke('media:soundCheck', spec, taskId),
   detectScenes: (p, start, duration, threshold) => ipcRenderer.invoke('media:scenes', p, start, duration, threshold),
   searchLibrary: (q) => ipcRenderer.invoke('library:search', q),
   downloadLibraryItem: (item, taskId) => ipcRenderer.invoke('library:download', item, taskId),

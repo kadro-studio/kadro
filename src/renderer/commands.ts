@@ -35,12 +35,16 @@ import {
 import { redo, select, toast, undo, useEditor } from './store/editor';
 import { importViaDialog } from './store/media';
 import { usePrompt } from './store/prompt';
+import { closePalette, openPalette, usePalette } from './store/palette';
+import { seamlessLoop } from './store/loop';
+import { toggleWeakPc, useWeakPc } from './store/weakpc';
+import { cycleSafeZone, isVertical916, pickSafeZone, useSafeZones, zoneName, ZONES, type ZoneChoice } from './store/safezones';
 import { setPrefs, usePrefs } from './store/prefs';
 import { commandFor, comboFromEvent, shortcutLabel } from './keymap';
 import { exportSrt } from './ai/tasks';
 import { importSubtitles } from './store/tools';
 import { checkUpdatesNow } from './store/updates';
-import { startTour } from './components/Onboarding';
+import { startTour, useTour } from './components/Onboarding';
 import type { MenuEntry } from './ui/ContextMenu';
 
 export async function saveSnapshot(): Promise<void> {
@@ -138,7 +142,23 @@ const RUN: Record<string, () => void> = {
     const sel = s.selection;
     if (sel.length === 1 || (s.linking && oneGroup(s.project, sel))) void reverseClip(sel[0]);
   },
+  seamlessLoop: () => void seamlessLoop(),
   toggleScopes: () => setPrefs({ showScopes: !usePrefs.getState().showScopes }),
+  palette: () => {
+    // Not over the recovery window or the guided tour: each takes keys of its own, and the palette would cover it.
+    if (useEditor.getState().recovery || useTour.getState().step !== null) return;
+    openPalette();
+  },
+  weakPc: () => {
+    toggleWeakPc();
+    const w = useWeakPc.getState();
+    // 'weak.on' names the balanced export mode, which is true only when the switch itself set it (saved.mode).
+    toast(t(!w.on ? 'weak.off' : w.saved.mode ? 'weak.on' : 'weak.onKeep'), 'success');
+  },
+  safeZones: () => zonesToast(cycleSafeZone()),
+  safeZonesTikTok: () => zonesToast(pickSafeZone('tiktok')),
+  safeZonesReels: () => zonesToast(pickSafeZone('reels')),
+  safeZonesShorts: () => zonesToast(pickSafeZone('shorts')),
   toolSelect: () => useEditor.setState({ tool: 'select' }),
   toolForward: () => useEditor.setState({ tool: 'forward' }),
   toolRipple: () => useEditor.setState({ tool: 'ripple' }),
@@ -148,8 +168,66 @@ const RUN: Record<string, () => void> = {
   toolRazor: () => useEditor.setState({ tool: 'razor' }),
 };
 
+/** B1a: says what the safe-zones command did; on a project that is not 9:16 it says once that nothing is drawn. */
+function zonesToast(c: ZoneChoice): void {
+  if (c === 'off') return void toast(t('zones.off'));
+  const st = useEditor.getState().project.settings;
+  if (!isVertical916(st.width, st.height)) return void toast(t('zones.notVertical'));
+  // An approximate zone says so in its own text, which takes the plain platform name.
+  if (ZONES[c].approx) toast(t('zones.onApprox', { name: t(`zones.${c}` as const) }));
+  else toast(t('zones.on', { name: zoneName(c, t) }));
+}
+
 export function runCommand(id: string): void {
   RUN[id]?.();
+}
+
+/** The state a toggle command is in, as text for the palette row; '' for commands that are not toggles. */
+export function commandState(id: string): string {
+  if (id === 'weakPc') return t(useWeakPc.getState().on ? 'weak.stateOn' : 'weak.stateOff');
+  if (id === 'safeZones') {
+    const p = useSafeZones.getState().platform;
+    return p === 'off' ? t('zones.stateOff') : zoneName(p, t);
+  }
+  const direct = { safeZonesTikTok: 'tiktok', safeZonesReels: 'reels', safeZonesShorts: 'shorts' }[id];
+  if (direct) return t(useSafeZones.getState().platform === direct ? 'zones.stateOn' : 'zones.stateOff');
+  return '';
+}
+
+/** Whether a command can do something right now: the same conditions the menus use for `disabled`. */
+export function commandAvailable(id: string): boolean {
+  const s = useEditor.getState();
+  const n = s.selection.length;
+  switch (id) {
+    case 'undo':
+      return s.past.length > 0;
+    case 'redo':
+      return s.future.length > 0;
+    case 'cut':
+    case 'copy':
+    case 'duplicate':
+    case 'delete':
+    case 'rippleDelete':
+    case 'muteClips':
+    case 'detachAudio':
+    case 'unlinkClips':
+    case 'nudgeLeft':
+    case 'nudgeRight':
+    case 'nudgeLeft10':
+    case 'nudgeRight10':
+      return n > 0;
+    case 'reverse':
+      // What RUN.reverse takes: one clip, or one linked group while linking is on.
+      return n === 1 || (s.linking && oneGroup(s.project, s.selection));
+    case 'pasteAttrs':
+      return !!s.clipboard && n > 0;
+    case 'linkClips':
+      return n >= 2;
+    case 'seamlessLoop':
+      return projectDuration(s.project) > 0;
+    default:
+      return !!RUN[id];
+  }
 }
 
 function seekTo(t: number): void {
@@ -169,6 +247,18 @@ export function toggleLoop(): void {
 
 export function handleKeyDown(e: KeyboardEvent): void {
   const target = e.target as HTMLElement | null;
+  if (usePalette.getState().open) {
+    // The palette's field handles its own keys (CommandPalette.tsx). A key from anywhere else, once the field has
+    // lost the focus, must not act on the timeline behind the palette: Esc and the palette's own shortcut close
+    // it, and any other key only gives the focus back to the field.
+    if (target?.closest('.cp-input')) return;
+    const combo = comboFromEvent(e);
+    if (e.key === 'Escape' || (combo && commandFor(combo) === 'palette')) {
+      e.preventDefault();
+      closePalette();
+    } else document.querySelector<HTMLElement>('.cp-input')?.focus();
+    return;
+  }
   if (target?.closest('input:not([type=range]):not([type=checkbox]), textarea, select, [contenteditable=true]')) return;
   // A tool window or a question (store/prompt.ts) is open: the timeline waits until it is answered.
   if (useEditor.getState().dialog || usePrompt.getState().current) return;
@@ -244,6 +334,7 @@ export function menus(): MenuDef[] {
         { label: t('menu.markIn'), shortcut: sc('markIn'), onClick: () => setMark('in') },
         { label: t('menu.markOut'), shortcut: sc('markOut'), onClick: () => setMark('out') },
         { label: t('menu.clearMarks'), shortcut: sc('clearMarks'), onClick: clearMarks },
+        { label: `${t('loop.cmd')}…`, shortcut: sc('seamlessLoop'), onClick: () => runCommand('seamlessLoop'), disabled: !commandAvailable('seamlessLoop') },
         { separator: true },
         { label: t('menu.pasteAttrs'), shortcut: sc('pasteAttrs'), onClick: () => openDialog('paste-attrs'), disabled: !s.clipboard || !hasSel },
         { label: t('link.link'), shortcut: sc('linkClips'), onClick: () => linkClips(s.selection), disabled: s.selection.length < 2 },
@@ -260,6 +351,12 @@ export function menus(): MenuDef[] {
         { label: t('menu.zoomFit'), shortcut: sc('zoomFit'), onClick: () => zoomToFit(timelineWidth()) },
         { label: t('cmd.loop'), shortcut: sc('loop'), checked: usePrefs.getState().loopPlayback, onClick: toggleLoop },
         { label: t('cmd.toggleScopes'), shortcut: sc('toggleScopes'), checked: usePrefs.getState().showScopes, onClick: () => runCommand('toggleScopes') },
+        { separator: true },
+        // Each platform shows its zones, or hides them when they are the ones shown.
+        ...([['tiktok', 'safeZonesTikTok', 'zones.cmdTikTok'], ['reels', 'safeZonesReels', 'zones.cmdReels'], ['shorts', 'safeZonesShorts', 'zones.cmdShorts']] as const).map(
+          ([platform, id, label]) => ({ label: t(label), shortcut: sc(id), checked: useSafeZones.getState().platform === platform, onClick: () => runCommand(id), disabled: !commandAvailable(id) }),
+        ),
+        { label: t('zones.cmd'), shortcut: sc('safeZones'), onClick: () => runCommand('safeZones'), disabled: !commandAvailable('safeZones') },
         { separator: true },
         { label: 'Українська', checked: useLang.getState().lang === 'uk', onClick: () => setLang('uk') },
         { label: 'Русский', checked: useLang.getState().lang === 'ru', onClick: () => setLang('ru') },
@@ -288,6 +385,8 @@ export function menus(): MenuDef[] {
       items: () => [
         { label: t('tour.menu'), onClick: () => startTour() },
         { label: t('simple.label'), checked: usePrefs.getState().simpleMode, onClick: () => setPrefs({ simpleMode: !usePrefs.getState().simpleMode }) },
+        // The palette stays reachable when its key went to another command or was removed.
+        { label: t('cmd.palette'), shortcut: sc('palette'), onClick: () => runCommand('palette') },
         { label: t('menu.shortcuts'), onClick: () => openDialog('shortcuts') },
         { separator: true },
         { label: t('menu.website'), onClick: () => window.open(SITE_URL) },

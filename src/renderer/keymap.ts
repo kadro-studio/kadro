@@ -17,6 +17,8 @@ export interface CommandDef {
 const cmd = (group: CommandGroup, id: string, label: I18nKey, ...keys: string[]): CommandDef => ({ id, group, label, keys });
 
 export const COMMANDS: CommandDef[] = [
+  // First on purpose: commandFor() is first-wins, and Ctrl+K used to be a second binding of Split (B4).
+  cmd('tools', 'palette', 'cmd.palette', 'Ctrl+KeyK'),
   cmd('file', 'newProject', 'menu.new', 'Ctrl+KeyN'),
   cmd('file', 'openProject', 'menu.open', 'Ctrl+KeyO'),
   cmd('file', 'save', 'menu.save', 'Ctrl+KeyS'),
@@ -37,7 +39,7 @@ export const COMMANDS: CommandDef[] = [
   cmd('edit', 'selectAll', 'menu.selectAll', 'Ctrl+KeyA'),
   cmd('edit', 'delete', 'menu.delete', 'Delete', 'Backspace'),
   cmd('edit', 'rippleDelete', 'menu.rippleDelete', 'Shift+Delete', 'Shift+Backspace'),
-  cmd('edit', 'split', 'menu.split', 'KeyS', 'Ctrl+KeyK'),
+  cmd('edit', 'split', 'menu.split', 'KeyS'),
   cmd('edit', 'splitAll', 'cmd.splitAll', 'Ctrl+Shift+KeyK'),
   cmd('edit', 'muteClips', 'cmd.muteClips'),
   cmd('edit', 'detachAudio', 'ctx.detachAudio'),
@@ -72,7 +74,13 @@ export const COMMANDS: CommandDef[] = [
   cmd('timeline', 'zoomFit', 'menu.zoomFit', 'Backslash', 'Ctrl+Digit0'),
   cmd('timeline', 'freeze', 'tool.freeze', 'Shift+KeyF'),
   cmd('timeline', 'reverse', 'sc.reverse', 'Ctrl+KeyR'),
+  cmd('timeline', 'seamlessLoop', 'loop.cmd'),
   cmd('timeline', 'toggleScopes', 'cmd.toggleScopes'),
+  cmd('tools', 'weakPc', 'weak.cmd'),
+  cmd('tools', 'safeZones', 'zones.cmd'),
+  cmd('tools', 'safeZonesTikTok', 'zones.cmdTikTok'),
+  cmd('tools', 'safeZonesReels', 'zones.cmdReels'),
+  cmd('tools', 'safeZonesShorts', 'zones.cmdShorts'),
 
   cmd('tools', 'toolSelect', 'cmd.toolSelect', 'KeyV'),
   cmd('tools', 'toolForward', 'cmd.toolForward', 'KeyA'),
@@ -233,6 +241,30 @@ export function resetAllCommands(): void {
 
 export function isCustomized(id: string): boolean {
   return usePrefs.getState().keymap[id] !== undefined;
+}
+
+/**
+ * Start-up clean-up of a saved keymap (B4). The palette's default key, Ctrl+K, was a second key of Split before, so a
+ * keymap saved by an older version can hold it for another command. For each such command: when it has another key,
+ * it loses the shared one (the palette wins); when that was its only key, the user's binding wins and the palette
+ * loses the combo. Pure and idempotent; returns the given object itself when there is nothing to clean.
+ */
+export function cleanPaletteKeys(keymap: Record<string, string[]>): Record<string, string[]> {
+  const out = { ...keymap };
+  // Judged by the palette's list as it was saved, so the result does not depend on the order of the commands.
+  const shared = bindingsOf('palette', keymap);
+  let changed = false;
+  for (const c of COMMANDS) {
+    if (c.id === 'palette') continue;
+    for (const combo of bindingsOf(c.id, keymap)) {
+      if (!shared.includes(combo)) continue;
+      const rest = bindingsOf(c.id, out).filter((k) => k !== combo);
+      if (rest.length > 0) out[c.id] = rest;
+      else out.palette = bindingsOf('palette', out).filter((k) => k !== combo);
+      changed = true;
+    }
+  }
+  return changed ? normalize(out) : keymap;
 }
 
 /** Drops overrides that equal the defaults, so later default changes still apply. */

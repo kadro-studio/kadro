@@ -116,25 +116,75 @@ export function tailLog(stderr: string, lines = 6): string {
 }
 
 const HW_TEST_CODEC: Record<HwEncoder, string> = { nvenc: 'h264_nvenc', qsv: 'h264_qsv', amf: 'h264_amf' };
-let hwProbe: Promise<HwEncoder[]> | null = null;
+/**
+ * How long one test run may take, in ms. A test takes under a second, but one was seen to hang in the
+ * graphics driver for 25 minutes, and every export waits for the answer.
+ */
+let hwTestLimit = 15_000;
+/** Tests of one encoder that may hit the limit before it counts as not available until the app restarts. */
+const HW_TEST_HITS = 3;
+
+/** What is known of each GPU encoder: its answer once a test gave one, the test under way, the tests that hit the limit. */
+const hwTests: Record<HwEncoder, { works?: boolean; running?: Promise<boolean>; hits: number }> = {
+  nvenc: { hits: 0 },
+  qsv: { hits: 0 },
+  amf: { hits: 0 },
+};
+
+/** For the checks only: another limit than 15 s. */
+export function setHwTestLimit(ms: number): void {
+  hwTestLimit = ms;
+}
+
+/**
+ * One test run: whether the encoder works, or null when the run hit the limit. It is killed then, and nobody
+ * waits for its end: a process stuck in a driver may outlive the kill, and a child of it may hold its pipes open.
+ */
+async function hwTestRun(codec: string): Promise<boolean | null> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(null);
+      stop.abort();
+    }, hwTestLimit);
+  });
+  const test = async (): Promise<boolean> => {
+    try {
+      const r = await run(ffmpegPath(), [
+        '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'color=black:s=256x256:d=0.1',
+        '-c:v', codec, '-f', 'null', '-',
+      ], { signal: stop.signal });
+      return r.code === 0;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    return await Promise.race([test(), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Whether one GPU encoder works. An answer is kept; a test that hit the limit is run again at the next call. */
+function hwWorks(name: HwEncoder): Promise<boolean> {
+  const known = hwTests[name];
+  if (known.works !== undefined) return Promise.resolve(known.works);
+  known.running ??= hwTestRun(HW_TEST_CODEC[name]).then((works) => {
+    known.running = undefined;
+    if (works !== null) known.works = works;
+    else if (++known.hits >= HW_TEST_HITS) known.works = false;
+    return works === true;
+  });
+  return known.running;
+}
 
 /** GPU encoders that work here. ffmpeg lists them even without the hardware, so each is test-run. */
 export function hwEncoders(): Promise<HwEncoder[]> {
-  hwProbe ??= Promise.all(
-    (Object.entries(HW_TEST_CODEC) as [HwEncoder, string][]).map(async ([name, codec]) => {
-      try {
-        const r = await run(ffmpegPath(), [
-          '-hide_banner', '-loglevel', 'error',
-          '-f', 'lavfi', '-i', 'color=black:s=256x256:d=0.1',
-          '-c:v', codec, '-f', 'null', '-',
-        ]);
-        return r.code === 0 ? name : null;
-      } catch {
-        return null;
-      }
-    }),
-  ).then((list) => list.filter((x): x is HwEncoder => x !== null));
-  return hwProbe;
+  const names = Object.keys(HW_TEST_CODEC) as HwEncoder[];
+  return Promise.all(names.map(hwWorks)).then((works) => names.filter((_, i) => works[i]));
 }
 
 export async function ffmpegVersion(): Promise<string> {

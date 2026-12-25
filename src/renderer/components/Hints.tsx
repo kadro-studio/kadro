@@ -1,8 +1,10 @@
+import { Fragment } from 'react';
 import { create } from 'zustand';
+import { emptySlot } from '../core/project';
 import type { Clip } from '../core/types';
 import { useT } from '../i18n';
 import { bindingsOf, comboLabel } from '../keymap';
-import { toast } from '../store/editor';
+import { toast, useEditor } from '../store/editor';
 import { setPrefs, usePrefs } from '../store/prefs';
 import { Icon } from '../ui/Icon';
 
@@ -43,7 +45,9 @@ function useTip(id: Tip) {
 
 export function MediaTip() {
   const t = useT();
-  if (!useTip('media')) return null;
+  // The tip is about files: a double-click on an unfilled template slot asks for its file instead.
+  const hasFile = useEditor((s) => s.project.media.some((m) => !emptySlot(m)));
+  if (!useTip('media') || !hasFile) return null;
   return (
     <div className="media-tip">
       <Icon name="info" size={14} />
@@ -72,9 +76,9 @@ export function TimelineHints() {
   const items = commands.flatMap(([id, label]) => {
     const combo = bindingsOf(id, keymap)[0];
     if (!combo) return [];
-    // Format each raw key separately so "Num +" remains one keycap.
+    // Format each raw key separately so "Num +" remains one keycap; a plus stands between the keycaps of a combination.
     return [<span className="hint-command" key={id}>
-      {combo.split('+').map((code) => <kbd key={code}>{comboLabel(code)}</kbd>)}
+      {combo.split('+').map((code, i) => <Fragment key={code}>{i > 0 && '+'}<kbd>{comboLabel(code)}</kbd></Fragment>)}
       {t(label)}
     </span>];
   });

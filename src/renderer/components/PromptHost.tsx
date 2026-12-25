@@ -8,11 +8,15 @@ const ICONS: Record<string, IconName> = { warning: 'alert', danger: 'alert', que
 export function PromptHost() {
   const p = usePrompt((s) => s.current);
   const focused = useRef<HTMLButtonElement>(null);
-  const [text, setText] = useState('');
+  // The field's text belongs to one question. It is set while rendering, not in an effect: the field must hold the
+  // offered text when it gets the focus, so that all of it is selected and typing replaces it. `n` makes a new field
+  // for each question, also when one takes the place of another.
+  const [field, setField] = useState<{ of: typeof p; n: number; text: string }>({ of: null, n: 0, text: '' });
+  if (field.of !== p) setField({ of: p, n: field.n + 1, text: p?.input?.value ?? '' });
+  const { text } = field;
 
   useEffect(() => {
     if (!p) return;
-    setText(p.input?.value ?? '');
     if (!p.input) focused.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -41,11 +45,12 @@ export function PromptHost() {
             {p.message && <p>{p.message}</p>}
             {p.input && (
               <input
+                key={field.n}
                 className="text-input prompt-input"
                 autoFocus
                 value={text}
                 placeholder={p.input.placeholder}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => setField({ ...field, text: e.target.value })}
                 onFocus={(e) => e.target.select()}
                 onKeyDown={(e) => e.key === 'Enter' && answer(main.id, text)}
               />

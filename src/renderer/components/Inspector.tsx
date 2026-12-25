@@ -196,7 +196,7 @@ function ProjectInfo({ project }: { project: Project }) {
               {s.width}×{s.height}
             </dd>
             <dt>{t('insp.frameRate')}</dt>
-            <dd>{t('common.fps', { fps: formatNumber(s.fps, lang) })}</dd>
+            <dd>{t('common.fps', { fps: formatNumber(s.fps, lang, 3) })}</dd>
             <dt>{t('insp.duration')}</dt>
             <dd>{formatTimecode(projectDuration(project), s.fps)}</dd>
           </dl>
@@ -632,7 +632,7 @@ function ChromaSection({ clip, set }: { clip: Clip; set: Setter }) {
             {hasEyeDropper && (
               <IconButton
                 icon="wand"
-                title="Pick"
+                title={t('p.pickKeyColor')}
                 onClick={async () => {
                   try {
                     const ED = (window as unknown as { EyeDropper: new () => { open(): Promise<{ sRGBHex: string }> } }).EyeDropper;

@@ -11,6 +11,7 @@ import { themePreview } from '../workshop/items';
 import { uid } from '../core/project';
 import { setLang, useLang, useT, type I18nKey, type Params } from '../i18n';
 import { setKeepAwake, setPerfMode, setPerfOption, setPrefs, setTheme, usePrefs } from '../store/prefs';
+import { setWeakPc, useWeakPc } from '../store/weakpc';
 import { cpuThreads, HW_ENCODER_NAMES, JOB_CHOICES, PACE_CHOICES, PERF_MODE_IDS, perfValues, setCpuThreads, threadChoices } from '../store/perf';
 import { ACCENTS, SURFACES, type Corners } from '../store/theme';
 import { Modal } from './Modal';
@@ -556,6 +557,7 @@ function PerformancePage() {
   const t = useT();
   const prefs = usePrefs();
   const perf = prefs.perf;
+  const weak = useWeakPc();
   const [open, setOpen] = useState(perf.mode === 'custom');
   const [hw, setHw] = useState<HwEncoder[]>([]);
   const [cpu, setCpu] = useState(cpuThreads());
@@ -589,6 +591,11 @@ function PerformancePage() {
   );
   return (
     <>
+      <label className="field toggle-field">
+        <span className="field-label">{t('weak.row')}</span>
+        <input type="checkbox" className="switch" checked={weak.on} onChange={(e) => setWeakPc(e.target.checked)} />
+      </label>
+      {hint('weak.hint')}
       <div className="field">
         <label className="field-label">{t('prefs.perf.mode')}</label>
         <div className="seg" role="group" aria-label={t('prefs.perf.mode')}>

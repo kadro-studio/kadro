@@ -16,6 +16,7 @@ import { Icon } from '../ui/Icon';
 import { IconButton } from '../ui/controls';
 import { deletePreset, saveExportPreset, usePresets, type ExportPreset } from '../store/presets';
 import { Modal } from './Modal';
+import { PrecheckPanel, usePrecheck } from './PrecheckPanel';
 import { BackgroundDialog, FreezeHeroDialog, SubtitlesDialog } from './AiDialog';
 import { CreditsDialog, EnhanceDialog, PasteAttributesDialog, VoiceoverDialog, type EnhanceKind } from './ToolDialogs';
 
@@ -154,9 +155,11 @@ const WRITE_PROBLEM: Record<WriteProblem, I18nKey> = { noFolder: 'export.errNoFo
 
 /**
  * A failed export in the language the window shows (as engine/exporter.ts says it in `error`): the file it could
- * not read or write, and why; or the encoder's own words under a head in words.
+ * not read or write, and why; the text of a code of the main process; or the encoder's own words under a head in words.
  */
 function readFailureText(t: ReturnType<typeof useT>, f: ExportFailure): string {
+  if (f.what === 'code') return t(f.key, f.params);
+  if (f.what === 'broke') return f.gone ? t('export.readGone', { name: f.name }) : t('export.readBroke', { name: f.name, time: formatDuration(f.at) });
   if (f.what === 'output') return t('export.writeFailed', { name: f.name, reason: t(WRITE_PROBLEM[f.problem]) });
   if (f.what === 'encoder') return f.said ? t('export.encoderFailed', { err: f.said }) : t('export.workerStopped');
   const reason = t(READ_PROBLEM[f.problem]);
@@ -196,6 +199,8 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   const markOut = useEditor((s) => s.project.markOut ?? null);
   const marked = useMemo(() => (markIn != null || markOut != null ? markedRange() : null), [markIn, markOut, duration]);
   const [useRange, setUseRange] = useState(!!marked);
+  // Batch B (B1b): the pre-export check, on what this export would contain. Advice only.
+  const check = usePrecheck({ presetId, format, range: useRange && marked ? marked : undefined });
   const [hw, setHw] = useState<HwEncoder[]>([]);
   useEffect(() => {
     void api.hwEncoders().then(setHw);
@@ -273,6 +278,8 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   };
 
   const start = async () => {
+    // The check never holds the export back: one still running stops (findings already shown stay).
+    if (check.running) check.cancel();
     let target = outPath;
     if (!target) {
       const p = await browse();
@@ -570,6 +577,7 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
         })}
         {estimate && ` · ${t('export.estimate', { size: estimate })}`}
       </div>
+      <PrecheckPanel check={check} disabled={running || duration <= 0} />
       {(running || progress) && !result && (
         <div className="export-status">
           <div className="progress">
@@ -577,13 +585,18 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
           </div>
           <div className="line">
             <span>
-              {progress?.phase === 'beats'
-                ? t('beat.working')
-                : progress?.phase === 'finish'
-                  ? t('export.encoding')
-                  : progress?.paused
-                    ? t('export.paused', { n: progress.frame, total: progress.total })
-                    : t('export.rendering', { n: progress?.frame ?? 0, total: progress?.total ?? 0 })}
+              {/* No report yet: how many frames there are is not known, so none are counted. */}
+              {!progress
+                ? t('export.preparing')
+                : progress.phase === 'beats'
+                  ? t('beat.working')
+                  : progress.phase === 'sound'
+                    ? t('export.mixing')
+                    : progress.phase === 'finish'
+                      ? t('export.encoding')
+                      : progress.paused
+                        ? t('export.paused', { n: progress.frame, total: progress.total })
+                        : t('export.rendering', { n: progress.frame, total: progress.total })}
             </span>
             <span>{progress && progress.phase === 'render' && progress.frame > 0 && !progress.paused ? t('export.eta', { fps: progress.fps.toFixed(1), eta }) : ''}</span>
           </div>
@@ -623,6 +636,14 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
       {result?.ok && !!result.unreadable?.length && (
         <div className="export-warn">{t(result.unreadable.length === 1 ? 'export.unreadableFile' : 'export.unreadableFiles', { list: result.unreadable.join(', ') })}</div>
       )}
+      {/* Files that broke off in the middle of a clip (damaged or incomplete): one line each, with the time from which
+          the clip stands still or, on a speed curve, is silent. */}
+      {result?.ok &&
+        result.stops?.map((x, i) => (
+          <div key={i} className="export-warn">
+            {t(x.what === 'sound' ? 'export.soundStops' : 'export.pictureStops', { name: x.name, time: formatDuration(x.at) })}
+          </div>
+        ))}
       {result && !result.ok && (
         <>
           <strong className="error-title">{t('export.failed')}</strong>
@@ -765,6 +786,9 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
       <p className="panel-hint" style={{ margin: 0 }}>
         {t('about.license')}
       </p>
+      <p className="panel-hint" style={{ margin: 0 }}>
+        {t('about.rnnoise')}
+      </p>
       <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
         <button className="btn primary" onClick={() => window.open(`${SITE_URL}#support`)}>
           {t('menu.support')}
@@ -784,7 +808,7 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
           <dd>{info.chrome}</dd>
           <dt>FFmpeg</dt>
           <dd style={{ userSelect: 'text' }}>{info.ffmpegVersion}</dd>
-          <dt>Platform</dt>
+          <dt>{t('about.platform')}</dt>
           <dd>{info.platform}</dd>
         </dl>
       )}

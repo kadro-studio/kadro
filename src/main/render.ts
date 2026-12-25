@@ -7,10 +7,11 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ffmpegPath, hwEncoders, tailLog } from './ffmpeg';
+import { ffmpegPath, hwEncoders, run, tailLog } from './ffmpeg';
+import { leadingSilence, meterFilter, parseMeter, SILENCE_FILTER, silenceLines } from './loudness';
 import { localInput } from './paths';
 import { applyPriority, cleanLoad, decoderThreadArgs, encoderThreadArgs, graphThreadArgs, shiftCpuUsed, shiftPreset } from './load';
-import { LATE_SOUND, renderWarped, segmentEnds, soundLead, soundSeek, usableWarp } from './timewarp';
+import { exitWithin, LATE_SOUND, pictureSeek, readErrorLines, renderWarped, segmentEnds, SOUND_BROKE, SoundBroke, soundLead, soundLength, soundRead, soundSeek, soundSkip, usableWarp, type SoundRead } from './timewarp';
 import {
   AUDIO_FX,
   eqGain,
@@ -24,6 +25,9 @@ import {
   type HwEncoder,
   type LoadPriority,
   type MatteSpec,
+  type SoundCheck,
+  type SoundCheckSpec,
+  type SoundCut,
   type WarpSegment,
 } from '../shared/api';
 
@@ -167,19 +171,33 @@ interface Decoder {
   /** The end of ffmpeg's log, and its exit code once it is done (null: stopped by a signal). */
   stderr: string;
   exited: Promise<number | null>;
+  /** What of ffmpeg's log says that the file broke off (readErrorLines). */
+  readErrors: ReturnType<typeof readErrorLines>;
+  /** `exited`, waited for once its frames have ended: undefined when it did not come in time (exitWithin). */
+  end?: Promise<number | null | undefined>;
 }
 
 const decoders = new Map<string, Decoder>();
 
 /**
+ * What decoderRead rejects with when a decoder that gave frames stopped before its range was over. The page reads the
+ * code (renderer/core/readProblem.ts decoderBreak) and knows the file and the time itself; what follows is for the console.
+ *   KADRO_DECODER_BROKE|<exit code, or "signal">|<the end of ffmpeg's log>   it crashed, or something else ended it
+ *   KADRO_DECODER_SHORT|<ffmpeg's line>                                      the file broke off (READ_ERRORS); ffmpeg
+ *                                                                            itself ended as usual, with exit code 0
+ */
+const DECODER_BROKE = 'KADRO_DECODER_BROKE';
+const DECODER_SHORT = 'KADRO_DECODER_SHORT';
+
+/**
  * setpts expression for a speed curve: the timeline second at which the frame
  * `T - STARTT` seconds into the source is shown. Each segment's speed changes
  * evenly on a log scale, so its source position is an exponential of time and
- * the time is a logarithm of the source position.
+ * the time is a logarithm of the source position. `src` is that position in the
+ * filter: the time since the first frame, or 'T' when second 0 is set already (pictureSeek).
  */
-export function warpExpr(segments: WarpSegment[]): string {
+export function warpExpr(segments: WarpSegment[], src = '(T-STARTT)'): string {
   const n = (x: number) => (Math.abs(x) < 1e-9 ? '0' : x.toFixed(9));
-  const src = '(T-STARTT)';
   const one = (g: WarpSegment): string => {
     const k = Math.log(g.v1 / g.v0);
     const rel = `(${src}-${n(g.s)})`;
@@ -226,9 +244,14 @@ export function decoderOpen(spec: DecoderSpec): string {
   // RGBA size, and the GPU converts them during compositing.
   const format = spec.format === 'yuva420p' || spec.format === 'rgba' ? spec.format : 'yuv420p';
   const usable = usableWarp(spec.warp);
+  const from = Math.max(0, spec.sourceIn);
+  // Transport and program streams (and the head of an .flv): found and placed by the file's own time stamps, and the
+  // first picture track, as the preview's copy takes. Null for any other file and without a clock (a failed probe).
+  const byClock = pictureSeek(spec.path, from, spec.clock);
   const vf = [
-    usable.length ? `setpts='${warpExpr(usable)}'` : `setpts=(PTS-STARTPTS)/${speed.toFixed(6)}`,
-    `fps=${fps}`,
+    ...(byClock ? [byClock.trim, byClock.place] : []),
+    usable.length ? `setpts='${warpExpr(usable, byClock ? 'T' : undefined)}'` : `setpts=${byClock ? 'PTS' : '(PTS-STARTPTS)'}/${speed.toFixed(6)}`,
+    `fps=${fps}${byClock ? ':start_time=0' : ''}`,
     format === 'rgba' ? `scale=${w}:${h}:flags=bicubic` : `scale=${w}:${h}:flags=bicubic:out_range=tv`,
     `format=${format}`,
   ].join(',');
@@ -245,8 +268,9 @@ export function decoderOpen(spec: DecoderSpec): string {
   const script = usable.length ? tempFile('.txt') : null;
   if (script) fs.writeFileSync(script, vf);
   args.push(
-    '-ss', Math.max(0, spec.sourceIn).toFixed(6),
+    ...(byClock?.seek ?? ['-ss', from.toFixed(6)]),
     '-i', spec.path,
+    ...(byClock ? ['-map', '0:v:0'] : []),
     '-an', '-sn',
     ...(script ? ['-filter_script:v', script] : ['-vf', vf]),
     '-t', (spec.duration + 2 / fps).toFixed(6),
@@ -260,6 +284,7 @@ export function decoderOpen(spec: DecoderSpec): string {
     reader: new FrameReader(proc, frameBytes(w, h, format)),
     frames: 0,
     stderr: '',
+    readErrors: readErrorLines(spec.path),
     exited: new Promise((resolve) => {
       proc.on('close', (code) => resolve(code));
       proc.on('error', (e) => {
@@ -269,7 +294,9 @@ export function decoderOpen(spec: DecoderSpec): string {
     }),
   };
   proc.stderr?.on('data', (c: Buffer) => {
-    dec.stderr = (dec.stderr + c.toString()).slice(-8000);
+    const text = c.toString();
+    dec.readErrors.add(text);
+    dec.stderr = (dec.stderr + text).slice(-8000);
   });
   const id = newId('dec');
   decoders.set(id, dec);
@@ -280,7 +307,10 @@ export function decoderOpen(spec: DecoderSpec): string {
  * The next frame, or null once the decoder has no more (its range is over or lies past the end of
  * the file: the layer shows nothing more, as before). A decoder that stopped with an error before
  * its first frame (a codec ffmpeg cannot read, a damaged file) rejects with ffmpeg's message
- * instead, so the export fails rather than leave the layer out without a word.
+ * instead, so the export fails rather than leave the layer out without a word. One that stopped after
+ * its first frame rejects with DECODER_BROKE or DECODER_SHORT, or the clip would stand still on its last
+ * picture in an export that looks finished (S14). A picture that only ends a little before the clip does
+ * (shared/smoothCopy.ts usableLength) is no failure: null, and the last picture is held.
  */
 export async function decoderRead(id: string): Promise<Buffer | null> {
   const d = decoders.get(id);
@@ -294,7 +324,18 @@ export async function decoderRead(id: string): Promise<Buffer | null> {
     const code = await d.exited;
     // Closed meanwhile (decoderClose, killAll): stopped on purpose, nothing to report.
     if (decoders.get(id) === d && code !== 0 && code !== null) throw new Error(tailLog(d.stderr) || `ffmpeg exited with code ${code}`);
+    return null;
   }
+  if (decoders.get(id) !== d) return null;
+  // The frames end before the process does: its exit code is still to come, mostly.
+  d.end ??= exitWithin(d.exited);
+  const code = await d.end;
+  // Closed by Kadro meanwhile (decoderClose, killAll), or no exit code in time: nothing is known to have failed.
+  if (decoders.get(id) !== d || code === undefined) return null;
+  // null: ended by a signal, and Kadro sends one only in decoderClose, which takes the decoder off the list first.
+  if (code !== 0) throw new Error([DECODER_BROKE, code ?? 'signal', tailLog(d.stderr)].join('|'));
+  const said = d.readErrors.said();
+  if (said) throw new Error([DECODER_SHORT, said].join('|'));
   return null;
 }
 
@@ -319,6 +360,8 @@ interface Job {
   failed: boolean;
   /** The file at the output's path before the job's ffmpeg started (fileState), or null. */
   before: FileState | null;
+  /** The clips on a speed curve whose sound broke off (mixSegments), told with the finished export. */
+  soundCuts?: SoundCut[];
 }
 
 interface FileState {
@@ -350,12 +393,89 @@ type MixSegment = AudioSegment & {
    * from the seek point, where it would otherwise move to the segment's start.
    */
   late?: boolean;
+  /** How the sound is read where the plain seek misses the moment (transport and program streams: soundRead). */
+  read?: SoundRead;
+  /** Its place inside a group that is mixed first (mixGroups): samples of silence before it, in place of `start`. */
+  shift?: number;
 };
+
+/**
+ * How much sound one ffmpeg command is given. Windows starts no process whose command line has more than 32,766
+ * characters (spawn ENAMETOOLONG), and each sound segment costs an input ("-ss … -t … -i <path>") and a filter chain
+ * there: from about 150 clips cut from one file no export could start. Beyond these limits the graph goes into a file
+ * and the segments are mixed in groups first (fitArgs). The checks lower them to reach every path with small projects.
+ */
+export const MIX_LIMITS = {
+  /** Characters of a command line as commandLength counts them: room is left under what Windows takes. */
+  commandLine: 30_000,
+  /**
+   * The longest command line Windows starts (measured: 32,766 characters start, 32,767 do not). A mix whose command is
+   * no longer than that as it stands was exported by one command before there were groups, and still is (fitArgs).
+   */
+  windowsLine: 32_766,
+  /** Sound inputs of one command: ffmpeg opens them all at once, each with a decoder of its own. */
+  inputs: 128,
+  /**
+   * The same when the temp folder has no room for the groups' WAVs (fitArgs): one command needs no such room and gives
+   * the same sound, only slower, so it is taken instead of a refusal. 300 is as many as was tried.
+   */
+  inputsNoRoom: 300,
+  /** Inputs of one group that is mixed first, at most (mixGroups takes fewer for a short list). */
+  groupInputs: 64,
+  /** Volume keys written as a chain of if(), one level each (ffmpeg refuses the chain from 99 keys on); more are written as a tree. */
+  chainKeys: 64,
+  /**
+   * Bytes that stay free on the drive of the temp folder (most often the system's) while the groups' WAVs are there:
+   * a round of groups that would leave less is refused before any of it is written (mixGroups).
+   */
+  tempSpare: 50_000_000,
+};
+
+/**
+ * Characters `args` take on a Windows command line, the space after each counted. Never less than Node writes: it
+ * quotes an argument with a space in it, and escapes that argument's quotes and some of its backslashes.
+ */
+const argsLength = (args: string[]): number => args.reduce((n, a) => n + a.length + 1 + (a === '' || /[ \t"]/.test(a) ? 2 + (a.match(/["\\]/g)?.length ?? 0) : 0), 0);
+/** The same for the whole command line of an ffmpeg started with `args`. */
+const commandLength = (args: string[]): number => argsLength([ffmpegPath(), ...args]);
+/**
+ * The command line of an ffmpeg started with `args` as Node writes it, counted to the character, where argsLength
+ * rounds up: an argument with a space, a tab or a quote in it gets quotes around it, a backslash before each of its
+ * quotes, and a second backslash for each one that stands before a quote or at its end.
+ */
+const lineLength = (args: string[]): number =>
+  [ffmpegPath(), ...args].reduce((n, a) => {
+    if (a === '') return n + 3;
+    if (!/[ \t"]/.test(a)) return n + a.length + 1;
+    let added = 2;
+    for (const m of a.matchAll(/(\\*)("|$)/g)) added += m[1].length + m[2].length;
+    return n + a.length + added + 1;
+  }, -1);
 
 /** A segment's place in the export, in whole milliseconds, as adelay takes it. */
 const delayMs = (seg: AudioSegment) => Math.max(0, Math.round(seg.start * 1000));
 
-function atempoChain(speed: number): string[] {
+/**
+ * The sample at which adelay puts a delay of `ms` milliseconds at 48 kHz. ffmpeg works it out in single precision
+ * (af_adelay: a float delay * sample_rate / 1000), so from 44.7 s on a delay can land a sample or more off its
+ * millisecond (2 samples within ten minutes, 16 within an hour). That is the place a clip has in every export;
+ * mixGroups keeps it.
+ */
+const adelaySample = (ms: number): number => Math.trunc(Math.fround(Math.fround(Math.fround(ms) * 48000) / 1000));
+
+/**
+ * What the export and the pre-export check reject with for numbers of a clip that cannot be right (a hand-made or
+ * damaged project file): a speed that is no number above 0 (atempoChain), and a sound segment of which some number is
+ * not a finite number (soundCheck checks them all, exportStart only where in its file the sound is read). The page
+ * says them in words: renderer/core/readProblem.ts codedFailure.
+ */
+const BAD_CLIP_SPEED = 'KADRO_BAD_CLIP_SPEED';
+const BAD_SOUND_SEGMENT = 'KADRO_BAD_SOUND_SEGMENT';
+
+/** atempo filters for a clip's speed (each takes 0.5 to 100). Exported for the unit check. */
+export function atempoChain(speed: number): string[] {
+  // A speed that is no number above 0 (a hand-made or damaged project file) would never leave the loops below.
+  if (typeof speed !== 'number' || !Number.isFinite(speed) || speed <= 0) throw new Error(BAD_CLIP_SPEED);
   const parts: string[] = [];
   let s = speed;
   while (s < 0.5) {
@@ -374,6 +494,23 @@ function atempoChain(speed: number): string[] {
 function volumeExpr(keys: { t: number; v: number }[], scale: number): string {
   const k = [...keys].sort((a, b) => a.t - b.t);
   const n = (x: number) => x.toFixed(6);
+  if (k.length > MIX_LIMITS.chainKeys) {
+    // Many keys (music ducked under a long recording has thousands): the same pieces with the same numbers, chosen by
+    // a balanced tree. The chain below is one level deeper with each key, and ffmpeg refuses it from 99 keys on.
+    // Piece i is heard before key i: the first key's level, then the line from key i-1 to key i, at last the last key's level.
+    const piece = (i: number): string => {
+      if (i === 0 || i === k.length) return n(k[Math.max(0, i - 1)].v);
+      const a = k[i - 1];
+      const b = k[i];
+      return `${n(a.v)}+(${n(b.v - a.v)})*(t-${n(a.t)})/${n(Math.max(1e-6, b.t - a.t))}`;
+    };
+    const pick = (lo: number, hi: number): string => {
+      if (lo === hi) return piece(lo);
+      const mid = (lo + hi) >> 1;
+      return `if(lt(t,${n(k[mid].t)}),${pick(lo, mid)},${pick(mid + 1, hi)})`;
+    };
+    return `${n(scale)}*${pick(0, k.length)}`;
+  }
   let expr = n(k[k.length - 1].v);
   for (let i = k.length - 2; i >= 0; i--) {
     const a = k[i];
@@ -405,6 +542,11 @@ function audioFxFilters(seg: AudioSegment): string[] {
   return f;
 }
 
+/** ffmpeg's input arguments for one sound segment. */
+const soundInput = (seg: MixSegment): string[] => [
+  ...(seg.read?.seek ?? soundSeek(seg.path, seg.sourceIn)), '-t', soundLength(seg.read, seg.sourceDuration).toFixed(6), '-i', seg.path,
+];
+
 /** Inputs and a filter graph that mixes all audio segments into [aout]. */
 export function audioGraph(segments: MixSegment[], firstInput: number, total: number) {
   const inputs: string[] = [];
@@ -412,10 +554,10 @@ export function audioGraph(segments: MixSegment[], firstInput: number, total: nu
   const labels: string[] = [];
   segments.forEach((seg, i) => {
     const idx = firstInput + i;
-    inputs.push(...soundSeek(seg.path, seg.sourceIn), '-t', seg.sourceDuration.toFixed(6), '-i', seg.path);
+    inputs.push(...soundInput(seg));
     // Sound that starts later in the file than the segment keeps its place: aresample fills the
     // gap from the seek point with silence (first_pts) before asetpts sets the start to 0.
-    const f = [seg.late ? 'aresample=48000:async=1:first_pts=0' : 'aresample=48000', 'aformat=sample_fmts=fltp:channel_layouts=stereo', ...atempoChain(seg.speed), 'asetpts=PTS-STARTPTS'];
+    const f = [...soundSkip(seg.read), seg.late ? 'aresample=48000:async=1:first_pts=0' : 'aresample=48000', 'aformat=sample_fmts=fltp:channel_layouts=stereo', ...atempoChain(seg.speed), 'asetpts=PTS-STARTPTS'];
     f.push(...audioFxFilters(seg));
     if (seg.volumeKeys?.length) f.push(`volume='${volumeExpr(seg.volumeKeys, seg.volume)}':eval=frame`);
     else if (Math.abs(seg.volume - 1) > 1e-4) f.push(`volume=${seg.volume.toFixed(4)}`);
@@ -425,8 +567,9 @@ export function audioGraph(segments: MixSegment[], firstInput: number, total: nu
       f.push(`afade=t=out:st=${Math.max(0, seg.duration - seg.fadeOut).toFixed(4)}:d=${seg.fadeOut.toFixed(4)}:curve=${FFMPEG_FADE[fadeCurveOf(seg.fadeOutCurve) ?? 'linear']}`);
     }
     f.push(`atrim=0:${seg.duration.toFixed(6)}`);
-    const delay = delayMs(seg);
-    if (delay > 0) f.push(`adelay=${delay}:all=1`);
+    // Inside a group mixed first the delay is given in samples ("S").
+    const delay = seg.shift ?? delayMs(seg);
+    if (delay > 0) f.push(`adelay=${delay}${seg.shift === undefined ? '' : 'S'}:all=1`);
     chains.push(`[${idx}:a]${f.join(',')}[a${i}]`);
     labels.push(`[a${i}]`);
   });
@@ -589,6 +732,328 @@ function buildArgs(spec: ExportSpec, hwAvailable: HwEncoder[]): { args: string[]
   return { args, encoder };
 }
 
+/**
+ * The export's sound segments as the mix reads them: where the sound of each file read without a curve starts (late),
+ * and the sound of each clip on a speed curve laid out first into a WAV of its own (listed in `temps`; the caller
+ * removes them). Such a clip whose file broke off is listed in `cuts`: it has no sound from there on. Throws
+ * 'cancelled' once `signal` is aborted.
+ */
+async function mixSegments(segments: AudioSegment[], temps: string[], cuts: SoundCut[], signal: AbortSignal, priority?: LoadPriority): Promise<MixSegment[]> {
+  // Where the sound of each file read without a curve starts.
+  const plain = segments.filter((seg) => usableWarp(seg.warp).length === 0).map((seg) => seg.path);
+  const leads = await soundLeads(plain);
+  if (signal.aborted) throw new Error('cancelled');
+  const audio: MixSegment[] = [];
+  for (const seg of segments) {
+    const warp = usableWarp(seg.warp);
+    if (warp.length === 0) {
+      const read = await soundRead(seg.path, seg.sourceIn);
+      audio.push({ ...seg, late: (leads.get(seg.path) ?? 0) - seg.sourceIn > LATE_SOUND, ...(read ? { read } : {}) });
+      continue;
+    }
+    const file = tempFile('.wav');
+    temps.push(file);
+    let heard: boolean;
+    const own: number[] = [];
+    try {
+      heard = await renderWarped({ path: seg.path, sourceIn: seg.sourceIn, warp, from: seg.warpFrom ?? 0, duration: seg.duration }, file, signal, priority, (at) => own.push(at));
+    } catch (e) {
+      // Told by its place in the export, which only this function knows.
+      if (e instanceof SoundBroke) throw new Error([SOUND_BROKE, seg.path, (seg.start + e.at).toFixed(3), e.said].join('|'));
+      throw warpFailure(e, file);
+    }
+    if (signal.aborted) throw new Error('cancelled');
+    for (const at of own) {
+      // Broken off because the file is gone (a drive taken out), not damaged.
+      if (!fs.existsSync(seg.path)) throw new Error([SOUND_GONE, seg.path].join('|'));
+      cuts.push({ path: seg.path, at: seg.start + at });
+    }
+    // No sound in that stretch of the file: nothing to mix (the mix is padded with silence), as for the clip without a curve.
+    if (!heard) continue;
+    const { warp: _warp, warpFrom: _from, ...rest } = seg;
+    audio.push({ ...rest, path: file, sourceIn: 0, sourceDuration: seg.duration, speed: 1, late: false });
+  }
+  return audio;
+}
+
+/** KADRO_SOUND_GONE|<path>: the sound of a clip on a speed curve broke off and its file is no longer there (mixSegments). */
+const SOUND_GONE = 'KADRO_SOUND_GONE';
+
+/** Bytes a second of a group's WAV takes: 48 kHz, two channels, four bytes a sample. */
+const GROUP_BYTES = 48000 * 2 * 4;
+
+/** Free bytes on the drive of the temp folder; null where the system does not tell. */
+function tempFree(): number | null {
+  try {
+    const s = fs.statfsSync(os.tmpdir());
+    return s.bavail * s.bsize;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The errors of an export (or of the check before it) whose sound could not be put into the temp folder: the sound of a
+ * clip on a speed curve (mixSegments), and what a long mix writes there (fitArgs, mixGroups). Each message is a code and
+ * its facts with "|" between them, a character no Windows path holds:
+ *   KADRO_TEMP_NO_SPACE|<folder>|<MB needed>|<MB free>   refused before a round of groups is started (mixGroups)
+ *   KADRO_TEMP_UNWRITABLE|<folder>|<reason>              a file could not be opened or written on; the reason, in
+ *                                                        ffmpeg's or the system's words, is for the console only
+ * renderer/core/readProblem.ts codedFailure reads them and says them in the user's language. ffmpeg's own lines about
+ * a group's WAV ("Error opening output …: Permission denied", "Error writing trailer: No space left on device") are
+ * not passed on: the page takes them for the export's own file (writeProblemOf there) and would name that file, on
+ * another disk, as the one that could not be written.
+ */
+const TEMP_NO_SPACE = 'KADRO_TEMP_NO_SPACE';
+const TEMP_UNWRITABLE = 'KADRO_TEMP_UNWRITABLE';
+const tempFull = (needMb: number, freeMb: number): Error => new Error([TEMP_NO_SPACE, os.tmpdir(), needMb, freeMb].join('|'));
+const tempFailure = (reason: string): Error => new Error([TEMP_UNWRITABLE, os.tmpdir(), reason].join('|'));
+
+/** ffmpeg's words for the system's errors that a temp file fails with. */
+const ERRNO_WORDS: Record<string, string> = { ENOSPC: 'No space left on device', EACCES: 'Permission denied', EPERM: 'Operation not permitted', ENOENT: 'No such file or directory' };
+
+/** The system's error `err` for a temp file, as tempFailure tells it. */
+const tempErrno = (err: NodeJS.ErrnoException): Error => tempFailure(ERRNO_WORDS[err.code ?? ''] ?? err.message);
+
+/** Writes a filter graph into the temp file `file`; a folder that does not take it is told as tempFailure tells it. */
+function writeTemp(file: string, text: string): void {
+  try {
+    fs.writeFileSync(file, text);
+  } catch (e) {
+    throw tempErrno(e as NodeJS.ErrnoException);
+  }
+}
+
+/**
+ * The error `e` of laying out a curved clip into the temp WAV `file`: tempFailure when it is the system's error for
+ * that file (renderWarped names the file in it); any other (ffmpeg's words, a code, 'cancelled') as it is.
+ */
+function warpFailure(e: unknown, file: string): unknown {
+  return e instanceof Error && typeof (e as NodeJS.ErrnoException).code === 'string' && e.message.includes(file) ? tempErrno(e) : e;
+}
+
+/** ffmpeg's lines for an output it could not go on writing; the only output of a group run is its WAV. */
+const WRITE_FAILED = /packet to the muxer|Error muxing a packet|Error writing trailer|Error closing file/;
+
+/**
+ * The error of a group run that ended with `code`: the end of ffmpeg's log (a source it could not read is named there),
+ * but tempFailure when what failed is the group's own file `wav`.
+ */
+function groupFailure(stderr: string, wav: string, code: number | null): Error {
+  const own = stderr.split(/\r?\n/).filter((l) => l.includes(`Error opening output ${wav}:`) || WRITE_FAILED.test(l));
+  if (own.length === 0) return new Error(tailLog(stderr) || `ffmpeg exited with code ${code}`);
+  // The system's reason ends such a line ("…: No space left on device"); not each of them has one.
+  return tempFailure(own.map((l) => /: ([^:]+)$/.exec(l.trim())?.[1]).find((reason) => reason) ?? 'Write error');
+}
+
+/** The command that mixes one group's `inputs` into the file `wav` (float samples: nothing is rounded on the way), its graph read from `script`. */
+const groupArgs = (inputs: string[], script: string, wav: string, length: number): string[] => [
+  '-hide_banner', '-loglevel', 'error', '-y', ...inputs, '-filter_complex_script', script,
+  '-map', '[aout]', '-c:a', 'pcm_f32le', '-ar', '48000', '-ac', '2', '-rf64', 'auto', '-t', length.toFixed(6), wav,
+];
+
+/**
+ * One round of mixing first: the segments in order of their start, in groups of up to MIX_LIMITS.groupInputs (fewer
+ * for a short list, and when their paths are long: a group's command line has the same limit), each group mixed by an ffmpeg of its own into
+ * a temp WAV that covers only the group's stretch of the export. Returns the list with each group's WAV in place of
+ * its segments. Nothing is heard of it: the WAV starts at the group's first segment and is delayed by that segment's
+ * milliseconds, as the segment itself would be; the others are delayed inside it by the samples that lie between
+ * their place and the first one's in an export made by one command (adelaySample; the difference of their
+ * milliseconds would be a sample or more off from 44.7 s on). So every sample lands where one command puts it, and
+ * with normalize=0 amix only adds (sound that overlaps across two groups is added in another order, which can move
+ * the last bit of a float sample). Throws 'cancelled' once `signal` is aborted, the end of ffmpeg's log when a group
+ * cannot be mixed, tempFull when the temp folder has no room for the round's WAVs (found before any is written) and
+ * tempFailure when it does not take them; the files are listed in `temps` first, so the caller removes them either way.
+ */
+async function mixGroups(list: MixSegment[], total: number, temps: string[], signal: AbortSignal, priority?: LoadPriority): Promise<MixSegment[]> {
+  const sorted = [...list].sort((a, b) => delayMs(a) - delayMs(b));
+  // ffmpeg's work on a group grows with its inputs times its length, its work on the mix of the groups with their
+  // number: about the square root of the count for each keeps the two together smallest. Measured on 300 clips of a
+  // 20-minute recording: 8.5 s of processor time in groups of 18 against 21 s in groups of 64, all of it before the
+  // export itself can start.
+  const size = Math.min(MIX_LIMITS.groupInputs, Math.max(2, Math.ceil(Math.sqrt(sorted.length))));
+  // The whole round is laid out before any of it is mixed: the room its WAVs need is known before the first is written.
+  type Group = { members: MixSegment[]; startMs: number; length: number; wav: string; script: string };
+  const round: (Group | MixSegment)[] = [];
+  for (let i = 0; i < sorted.length; ) {
+    const first = sorted[i];
+    const startMs = delayMs(first);
+    const startSample = adelaySample(startMs);
+    const wav = tempFile('.wav');
+    const script = tempFile('.txt');
+    temps.push(wav, script);
+    const members: MixSegment[] = [];
+    let end = 0;
+    let room = MIX_LIMITS.commandLine - commandLength(groupArgs(audioGraph([], 0, total).inputs, script, wav, total));
+    for (; i < sorted.length && members.length < size; i++) {
+      const cost = argsLength(soundInput(sorted[i]));
+      if (members.length && cost > room) break;
+      room -= cost;
+      const shift = adelaySample(delayMs(sorted[i])) - startSample;
+      members.push({ ...sorted[i], shift });
+      end = Math.max(end, shift / 48000 + sorted[i].duration);
+    }
+    if (members.length === 1) {
+      // Nothing to mix it with: it stands for itself.
+      removeFiles([wav, script]);
+      round.push(first);
+      continue;
+    }
+    // Up to the group's last sound, and no further than the export's end. A millisecond more, so that rounding the
+    // length never costs the last sample; what it adds is silence.
+    round.push({ members, startMs, length: Math.max(0, Math.min(end, total - startSample / 48000)) + 0.001, wav, script });
+  }
+  // The most this round adds to the temp folder: each WAV as it is written, less the files of this export that it
+  // holds from then on (they go as soon as their group is mixed). The sound takes 23 MB a minute there, 1.4 GB an
+  // hour, on the system's drive as a rule, where the export itself may go to another: a drive that fills up while a
+  // group is written fails the export late, and every other program with it.
+  let held = 0;
+  let most = 0;
+  for (const g of round) {
+    if (!('members' in g)) continue;
+    held += g.length * GROUP_BYTES;
+    most = Math.max(most, held);
+    for (const seg of g.members) if (temps.includes(seg.path)) held -= fileState(seg.path)?.size ?? 0;
+  }
+  const free = most > 0 ? tempFree() : null;
+  if (free !== null && most + MIX_LIMITS.tempSpare > free) {
+    throw tempFull(Math.ceil((most + MIX_LIMITS.tempSpare) / 1e6), Math.floor(free / 1e6));
+  }
+  const out: MixSegment[] = [];
+  for (const g of round) {
+    if (!('members' in g)) {
+      out.push(g);
+      continue;
+    }
+    const graph = audioGraph(g.members, 0, g.length);
+    writeTemp(g.script, graph.filter);
+    if (signal.aborted) throw new Error('cancelled');
+    const r = await run(ffmpegPath(), groupArgs(graph.inputs, g.script, g.wav, g.length), { signal, priority });
+    if (signal.aborted) throw new Error('cancelled');
+    if (r.code !== 0) throw groupFailure(r.stderr, g.wav, r.code);
+    // Files of this export that are now inside the group's WAV (the sound of a curved clip, the WAVs of an earlier
+    // round) go at once: a long export would otherwise keep every round's copy of its sound until it ends.
+    removeFiles([g.script, ...g.members.map((seg) => seg.path).filter((file) => temps.includes(file))]);
+    out.push({ path: g.wav, sourceIn: 0, sourceDuration: g.length, speed: 1, start: g.startMs / 1000, duration: g.length, volume: 1, fadeIn: 0, fadeOut: 0, late: false });
+  }
+  return out;
+}
+
+/**
+ * The arguments `build` makes of the mix `audio`, as Windows can start them. A mix that fits one command line gets
+ * exactly the arguments it always had. A longer one has its graph written into a temp file (-filter_complex_script;
+ * ffmpeg reads the same text from it), and when its inputs alone are too many or too long, its segments are mixed in
+ * groups first (mixGroups), round after round, until the rest fits. When the temp folder has no room for the first
+ * round, a mix of up to MIX_LIMITS.inputsNoRoom inputs that fits one command with its graph in a file is made by that
+ * command after all. Every file made is listed in `temps`.
+ */
+async function fitArgs(audio: MixSegment[], build: (audio: MixSegment[]) => string[], total: number, temps: string[], signal: AbortSignal, priority?: LoadPriority): Promise<string[]> {
+  const fits = (a: string[]) => commandLength(a) < MIX_LIMITS.commandLine;
+  let args = build(audio);
+  // No graph, no sound to shorten: whatever its length, the command is left as it is.
+  if (!args.includes('-filter_complex')) return args;
+  // A command that Windows starts as it stands stays one command, however many inputs it has: such a mix was exported
+  // so before there were groups (up to 173 clips cut from a file with a short path). Mixed in groups it would begin to
+  // need room in the temp folder and fail without it, and where its sound overlaps the last bit of a sample could change.
+  const asBefore = lineLength(args) <= MIX_LIMITS.windowsLine;
+  if ((asBefore || audio.length <= MIX_LIMITS.inputs) && fits(args)) return args;
+  const script = tempFile('.txt');
+  temps.push(script);
+  const scripted = (a: string[]) => {
+    const at = a.indexOf('-filter_complex');
+    return [...a.slice(0, at), '-filter_complex_script', script, ...a.slice(at + 2)];
+  };
+  // The refusal of the first round for lack of room, while one command goes on without the groups.
+  let refused: Error | null = null;
+  for (let list = audio; !asBefore && (list.length > MIX_LIMITS.inputs || !fits(scripted(args))); ) {
+    let next: MixSegment[];
+    try {
+      next = await mixGroups(list, total, temps, signal, priority);
+    } catch (e) {
+      // Only the first round: nothing has been mixed or removed yet, so every input of the whole mix is still there.
+      if (list !== audio || audio.length > MIX_LIMITS.inputsNoRoom || !fits(scripted(args)) || !(e instanceof Error) || !e.message.startsWith(TEMP_NO_SPACE)) throw e;
+      refused = e;
+      break;
+    }
+    // No two segments fit one group (paths of thousands of characters): left as it is, and the start says why.
+    if (next.length === list.length) break;
+    list = next;
+    args = build(list);
+  }
+  if (fits(args)) return args;
+  // Its inputs alone are that long (paths of a thousand characters): the graph file would not help, and Windows starts it.
+  if (asBefore && !fits(scripted(args))) return args;
+  try {
+    // No line break at the end: the file's text is the graph, to the character.
+    writeTemp(script, args[args.indexOf('-filter_complex') + 1]);
+  } catch (e) {
+    // A temp folder that takes no file (full, or not to be written) does not stop a command that starts without one.
+    if (asBefore) return args;
+    // No room for the groups and none for the graph either: the refusal, which has the figures.
+    throw refused ?? e;
+  }
+  return scripted(args);
+}
+
+/** The numbers of a sound segment that the mix's arguments are made from. */
+const segmentNumbers = (seg: AudioSegment): unknown[] => [seg.sourceIn, seg.sourceDuration, seg.speed, seg.start, seg.duration, seg.volume];
+
+/**
+ * A timestamp for every frame of the check's own chain, as audioGraph gives a delayed single clip: the sample count
+ * where a frame has none. A single clip with no sound in its range reaches [aout] as apad's frames without timestamps
+ * (the export's encoder counts those itself); silencedetect then told its silence at "NOPTS" and at a time far below
+ * zero, and the lead was right only by the way those lines happen to be read.
+ */
+const COUNTED_PTS = "asetpts='if(gte(PTS,0),PTS,round(N/SR/TB))'";
+
+/**
+ * The pre-export check's sound pass (batch B, B1b): the export's own mix (mixSegments + audioGraph, as exportStart
+ * builds it) through silencedetect and a loudness meter into ffmpeg's null output. Nothing is written but temp files:
+ * the WAVs of curved clips, and for a long mix what the export writes for it too (fitArgs: the graph file, the groups'
+ * WAVs and graph files), all removed at the end. Aborting `signal` kills ffmpeg and throws 'cancelled'.
+ */
+export async function soundCheck(spec: SoundCheckSpec, signal: AbortSignal): Promise<SoundCheck> {
+  const duration = Math.max(0.05, Number(spec.duration) || 0);
+  // No sound in the export at all: nothing to run.
+  if (!spec.audio.length) return { lufs: -Infinity, lead: duration, meter: 'none' };
+  for (const seg of spec.audio) {
+    localInput(seg.path);
+    // This runs in the main process: a segment whose numbers are not numbers (a hand-made or damaged project file) is
+    // refused before anything is built from them.
+    if (!segmentNumbers(seg).every((n) => typeof n === 'number' && Number.isFinite(n))) throw new Error(BAD_SOUND_SEGMENT);
+  }
+  const temps: string[] = [];
+  const cuts: SoundCut[] = [];
+  try {
+    const audio = await mixSegments(spec.audio, temps, cuts, signal);
+    if (!audio.length) return { lufs: -Infinity, lead: duration, meter: 'none' };
+    const meter = meterFilter(duration);
+    // As many clips as the export itself takes: the same graph file and groups (fitArgs).
+    const args = await fitArgs(
+      audio,
+      (a) => {
+        const g = audioGraph(a, 0, duration);
+        return ['-hide_banner', '-nostats', ...g.inputs, '-filter_complex', `${g.filter};[aout]${COUNTED_PTS},${SILENCE_FILTER},${meter}[chk]`, '-map', '[chk]', '-t', duration.toFixed(6), '-f', 'null', '-'];
+      },
+      duration,
+      temps,
+      signal,
+    );
+    // run keeps only the end of a long log (the meter's report is there); the first silence is told earlier, after the
+    // inputs are listed, however long that list is, so silencedetect's own lines are picked out as the log arrives.
+    const silence = silenceLines();
+    const r = await run(ffmpegPath(), args, { signal, onStderr: silence.add });
+    if (signal.aborted) throw new Error('cancelled');
+    const lufs = parseMeter(r.stderr);
+    if (lufs === null) throw new Error(tailLog(r.stderr) || 'Sound check failed');
+    return { lufs, lead: leadingSilence(silence.text(), duration), meter: meter.startsWith('loudnorm') ? 'loudnorm' : 'ebur128', ...(cuts.length ? { cuts } : {}) };
+  } catch (e) {
+    throw signal.aborted ? new Error('cancelled') : e;
+  } finally {
+    removeFiles(temps);
+  }
+}
+
 /** soundLead of each of `files`, probed four at a time. */
 async function soundLeads(files: string[]): Promise<Map<string, number>> {
   const todo = [...new Set(files)];
@@ -621,6 +1086,11 @@ export async function exportStart(spec: ExportSpec): Promise<string> {
   const load = cleanLoad(spec.load);
   // Every file the sound is read from, checked before anything is laid out or started (a GIF has no sound).
   if (spec.format !== 'gif') for (const seg of spec.audio) localInput(seg.path);
+  // Where in its file each sound is read, in numbers (a hand-made or damaged project file may have text there). Only
+  // that: text in a volume, a fade or a start drops out of the filters, and a speed is refused where its filter is made.
+  // A clip on a curve is read along the curve, not for sourceDuration.
+  const placed = (seg: AudioSegment) => Number.isFinite(seg.sourceIn) && (Number.isFinite(seg.sourceDuration) || usableWarp(seg.warp).length > 0);
+  if (spec.format !== 'gif' && !spec.audio.every(placed)) throw new Error(BAD_SOUND_SEGMENT);
   // So is the output: a folder of that name, said before any sound is laid out.
   if (isFolder(spec.outPath)) throw new Error(OUTPUT_IS_FOLDER);
   // The sound of each clip on a speed curve is laid out first, into a file of its own.
@@ -630,30 +1100,24 @@ export async function exportStart(spec: ExportSpec): Promise<string> {
   const key = typeof spec.cancelKey === 'string' && spec.cancelKey ? spec.cancelKey : newId('layout');
   layouts.set(key, abort);
   try {
-    // Where the sound of each file read without a curve starts (a GIF reads no sound).
-    const plain = spec.format === 'gif' ? [] : spec.audio.filter((seg) => usableWarp(seg.warp).length === 0).map((seg) => seg.path);
-    const leads = await soundLeads(plain);
+    // A GIF reads no sound (buildArgs mixes none for it).
+    const cuts: SoundCut[] = [];
+    const audio = spec.format === 'gif' ? [] : await mixSegments(spec.audio, temps, cuts, abort.signal, load?.priority);
+    // Only these exports can use a GPU encoder; the others do not wait for its test (up to 15 s when it hangs).
+    const mayUseGpu = (spec.format === 'mp4' || spec.format === 'mp4-hevc') && spec.encoder !== 'cpu';
+    const hw = mayUseGpu ? await hwEncoders() : [];
     if (abort.signal.aborted) throw new Error('cancelled');
-    const audio: MixSegment[] = [];
-    for (const seg of spec.audio) {
-      const warp = spec.format === 'gif' ? [] : usableWarp(seg.warp);
-      if (warp.length === 0) {
-        audio.push({ ...seg, late: (leads.get(seg.path) ?? 0) - seg.sourceIn > LATE_SOUND });
-        continue;
-      }
-      const file = tempFile('.wav');
-      temps.push(file);
-      const heard = await renderWarped({ path: seg.path, sourceIn: seg.sourceIn, warp, from: seg.warpFrom ?? 0, duration: seg.duration }, file, abort.signal, load?.priority);
-      if (abort.signal.aborted) throw new Error('cancelled');
-      // No sound in that stretch of the file: nothing to mix (the mix is padded with silence), as for the clip without a curve.
-      if (!heard) continue;
-      const { warp: _warp, warpFrom: _from, ...plain } = seg;
-      audio.push({ ...plain, path: file, sourceIn: 0, sourceDuration: seg.duration, speed: 1, late: false });
-    }
-    const hw = await hwEncoders();
-    if (abort.signal.aborted) throw new Error('cancelled');
-    const { args, encoder } = buildArgs({ ...spec, audio, load }, hw);
-    return startJob(args, spec.outPath, encoder, temps, 'export', load?.priority);
+    let encoder: string = spec.format;
+    const build = (a: MixSegment[]) => {
+      const b = buildArgs({ ...spec, audio: a, load }, hw);
+      encoder = b.encoder;
+      return b.args;
+    };
+    // Hundreds of clips with sound do not fit one command line: their graph goes into a file, or they are mixed in groups first.
+    const args = await fitArgs(audio, build, spec.duration, temps, abort.signal, load?.priority);
+    const id = startJob(args, spec.outPath, encoder, temps, 'export', load?.priority);
+    if (cuts.length) jobs.get(id)!.soundCuts = cuts;
+    return id;
   } catch (e) {
     removeFiles(temps);
     // Stopped by exportCancel or killAll (the page or the process is going away): that is the reason, whatever broke on the way.
@@ -771,7 +1235,7 @@ export async function exportFinish(id: string): Promise<ExportResult> {
   const code = await job.exited;
   jobs.delete(id);
   exportJobsChanged();
-  if (code === 0 && !job.failed) return { ok: true, encoder: job.encoder };
+  if (code === 0 && !job.failed) return { ok: true, encoder: job.encoder, ...(job.soundCuts ? { soundCuts: job.soundCuts } : {}) };
   // ffmpeg failed at the end, where a sound-only export learns of any failure (and an MP4 of a disk
   // that fills up with its last packets or its index): what it began to write goes, as after a
   // failure while frames are sent (exportCancel).

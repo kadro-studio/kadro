@@ -6,6 +6,7 @@ import { clipEnd, defaultTextStyle, findClip, makeClip, makeTrack, mediaMap, nex
 import { clipHasAudio } from '../core/scene';
 import { hasCurve, localAtSource } from '../core/speed';
 import { TEXT_PRESETS } from '../core/textPresets';
+import { decoderBreak } from '../core/readProblem';
 import { formatTimecode } from '../core/time';
 import type { Clip } from '../core/types';
 import { mediaWorker } from '../engine/mediaWorker';
@@ -257,11 +258,18 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
     }),
     label,
   );
+  // The file broke off before the clip's end (main/render.ts decoderRead): no copy is made, or its rest would stand
+  // still behind the last matte.
+  let whole = true;
+  const notWhole = (e: unknown): never => {
+    if (e instanceof Error && decoderBreak(e.message)) whole = false;
+    throw e;
+  };
   try {
     let last: Uint8Array | null = null;
     for (let k = 0; k < total; k++) {
       if (cancel.cancelled) throw new Error('cancelled');
-      const frame = await asTool(mediaWorker.decoderRead(dec), label);
+      const frame = await asTool(mediaWorker.decoderRead(dec).catch(notWhole), label);
       const alpha: Uint8Array | null = frame ? await matte(frame, mw, mh, MATTE_MODEL.id, onProgress) : last;
       if (!alpha) break;
       last = alpha;
@@ -272,6 +280,8 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
     if (!r.ok) throw new Error(toolFailText(r.error ?? 'Encoding failed', label));
   } catch (e) {
     await mediaWorker.exportCancel(job);
+    // What ffmpeg said went to the console (asTool).
+    if (!whole) throw new Error(t('ai.readBroke', { name: label }));
     throw e;
   } finally {
     await mediaWorker.decoderClose(dec);

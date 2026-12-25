@@ -28,7 +28,7 @@ import {
   applyFilter,
   applyLookPreset,
   applyLutToClips,
-  applyTransition,
+  applyTransitionTo,
   openDialog,
   setLeftTab,
 } from '../store/actions';
@@ -547,7 +547,7 @@ function TransitionsPanel() {
   });
   const apply = (type: string) => {
     if (selection.length === 0) toast(t('toast.selectClipFirst'));
-    for (const id of selection) applyTransition(id, type);
+    applyTransitionTo(selection, type);
   };
   return (
     <>

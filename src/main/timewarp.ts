@@ -11,16 +11,100 @@
 // not matter.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { ffmpegPath, ffprobePath, run } from './ffmpeg';
+import { ffmpegPath, ffprobePath, run, tailLog } from './ffmpeg';
 import { localInput } from './paths';
 import { applyPriority } from './load';
-import type { LoadPriority, WarpSegment } from '../shared/api';
+import { SEEK_BY_CLOCK, type DecoderSpec, type LoadPriority, type WarpSegment } from '../shared/api';
 
 /**
  * The message of a decode of a clip's sound that failed without a word from ffmpeg; the page
  * shows it in words (export.soundUnreadable).
  */
 export const SOUND_UNREADABLE = 'KADRO_SOUND_UNREADABLE';
+
+/**
+ * What ffmpeg 6.1.1 writes when the file it reads breaks off, although it then ends with exit code 0, as at the normal
+ * end of a file. Only exact words seen in such runs (2026-12-24, S14): a decoder's own complaints ("co located POCs
+ * unavailable", "mmco: unref short failure", "Invalid NAL unit size", "Error splitting the input into NAL units") come
+ * with files that play well too and must never be added here.
+ */
+const READ_ERRORS = [
+  // An MP4 or MOV cut off, or whose reads are refused from some place on ("stream 0, offset 0xa7140: partial file").
+  'partial file',
+  // An MKV or WebM cut off.
+  'File ended prematurely',
+  // Any file whose reads are refused from some place on (a drive or a network folder that drops out); the first of the
+  // two from the demuxer, the second from its reader ("…: Permission denied").
+  'Error during demuxing',
+  'Error retrieving a packet from demuxer',
+  // The same in an MKV ("Read error at pos. 1134091 (0x114e0b)").
+  'Read error at pos',
+];
+
+/**
+ * Looks for READ_ERRORS in the log of an ffmpeg that reads `file`, as it arrives: a log cut to its last part may have
+ * lost the line, as a damaged file can add hundreds after it. `said()` is the first such line, '' while there is none.
+ * The file's own name does not count (a clip may be called "partial file.mp4").
+ */
+export function readErrorLines(file: string): { add(chunk: string): void; said(): string } {
+  let found = '';
+  let rest = '';
+  const look = (line: string) => {
+    const words = line.split(file).join('');
+    if (!found && READ_ERRORS.some((p) => words.includes(p))) found = line.trim();
+  };
+  return {
+    add(chunk) {
+      if (found) return;
+      const lines = (rest + chunk).split(/\r?\n/);
+      // A line is looked at once it is whole; one without an end is no message and only its last part is kept.
+      rest = lines.pop()!.slice(-4000);
+      for (const line of lines) look(line);
+    },
+    said() {
+      look(rest);
+      return found;
+    },
+  };
+}
+
+/**
+ * How long the end of an ffmpeg is waited for once its output has ended (ms). It ends within a few ms of that; on a PC
+ * under full load, or with a file on a network folder that is slow to close, it may take far longer, and giving up then
+ * would hide that it failed. Five seconds is what the export gives each step of its clean-up. Only a process that
+ * closed its output and stays alive costs that long, once.
+ */
+export const EXIT_WAIT_MS = 5000;
+
+/** `exited`'s value, or undefined when it does not come within EXIT_WAIT_MS. */
+export function exitWithin<T>(exited: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => (timer = setTimeout(() => resolve(undefined), EXIT_WAIT_MS)));
+  return Promise.race([exited, late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The sound of a clip on a speed curve whose decode stopped with an error before the clip's end:
+ * KADRO_SOUND_BROKE|<path>|<second>|<ffmpeg's words, for the console>. The second is the clip's own in renderWarped's
+ * error, the export's in the one main/render.ts passes on (renderer/core/readProblem.ts soundBroke reads it).
+ */
+export const SOUND_BROKE = 'KADRO_SOUND_BROKE';
+export class SoundBroke extends Error {
+  constructor(
+    path: string,
+    /** Seconds into the clip at which its sound ends. */
+    readonly at: number,
+    readonly said: string,
+  ) {
+    super([SOUND_BROKE, path, at.toFixed(3), said].join('|'));
+  }
+}
+
+/**
+ * Sound missing at the very end of a clip that is not worth a word (s): five frames at 25 a second, as the picture has
+ * it (renderer/engine/exporter.ts HOLD_FRAMES).
+ */
+const SOUND_END_SLACK = 0.2;
 
 /**
  * How much later than a read's start its file's sound may begin before the gap counts: a gap
@@ -70,6 +154,168 @@ export function soundLead(file: string): Promise<number> {
 export function soundSeek(file: string, at: number): string[] {
   return Math.abs(at) < 5e-7 && /\.webm$/i.test(file) ? [] : ['-ss', at.toFixed(6)];
 }
+
+/**
+ * How far before the moment asked for a file of SEEK_BY_CLOCK is opened, seconds. ffmpeg jumps into such a file by time
+ * stamps, to a place that is seldom a key frame, and gives no picture (H.265: grey ones) up to the next key frame. 12 s
+ * holds the 250 frames that x264 leaves between two of them at 24 frames a second and up. Where they lie further apart
+ * the first picture that comes is held up to its own time, and every later one is in step.
+ */
+const CLOCK_LEAD = 12;
+/** What a time stamp may lie before the moment and still count as on it: the stamps and the start are rounded. */
+const CLOCK_SLACK = 0.002;
+/**
+ * An .flv has its key frames listed or is read up to one, so ffmpeg's plain seek finds the picture; only near its start
+ * (up to about 0.1 s with B-frames) it goes to the second key frame. Its first second is read from the start instead.
+ */
+const FLV_HEAD = 1;
+/**
+ * Time stamps that jump by more than this (or back at all: by more than 0.1 s), seconds, are a hole in the file's clock: a
+ * joined recording, a TV recording with a part cut out. Read without -copyts, ffmpeg closes such holes itself, with these
+ * limits (dts_delta_threshold); the preview's copy and the sound are read that way. With -copyts pictureSeek does it.
+ */
+const CLOCK_HOLE = 10;
+/** What ffprobe calls the containers of SEEK_BY_CLOCK: a file may be named .ts and be something else. */
+export const CLOCK_CONTAINER = /^(?:mpegts|mpeg|flv)$/;
+const isFlv = (file: string): boolean => /\.flv$/i.test(file);
+
+/** How the picture of a file of SEEK_BY_CLOCK is read from a moment on (pictureSeek). */
+export interface PictureSeek {
+  /** Before '-i'. It holds -copyts, which counts for the whole command: only for an ffmpeg that reads this file alone. */
+  seek: string[];
+  /** The filters that close holes in the clock and drop the frames before the moment. */
+  trim: string;
+  /**
+   * The filter after it: the moment becomes second 0. A picture that begins later (the file's picture starts after its
+   * sound, a key frame lies too far back) keeps its own time; one less than a frame late is the clip's first
+   * picture, at 0, as with every other file. So is one that comes more than CLOCK_HOLE late after a jump: the moment
+   * lies in a hole of the clock, where it would stand still for minutes.
+   */
+  place: string;
+}
+
+/**
+ * How to read the picture of `file` from `at` seconds on by its own time stamps, or null where ffmpeg's plain seek is
+ * right (every container but those of SEEK_BY_CLOCK) and where `clock` is not known (its probe failed): the caller then
+ * uses the arguments it always had. -start_at_zero is not used: it is wrong when the picture begins after the sound.
+ */
+export function pictureSeek(file: string, at: number, clock: DecoderSpec['clock']): PictureSeek | null {
+  if (!clock || !SEEK_BY_CLOCK.test(file)) return null;
+  const { start, frame } = clock;
+  // They go into filter text: numbers only.
+  if (typeof start !== 'number' || !Number.isFinite(start) || typeof frame !== 'number' || !Number.isFinite(frame) || frame <= 0) return null;
+  if (isFlv(file) && at >= FLV_HEAD) return null;
+  const from = at - CLOCK_LEAD;
+  const jump = from > 0.001;
+  const moment = start + at;
+  return {
+    // ffmpeg's own cut at the jump (accurate_seek) would come before the holes are closed: it drops a joined recording's
+    // second part where its clock begins anew.
+    seek: ['-copyts', ...(jump ? ['-noaccurate_seek', '-ss', from.toFixed(6)] : [])],
+    trim: `setpts='PTS-st(0,ld(0)+if(lt(PTS-PREV_INPTS,-0.1/TB)+gt(PTS-PREV_INPTS,${CLOCK_HOLE}/TB),PTS-PREV_INPTS-${frame.toFixed(6)}/TB,0))',trim=start=${(moment - CLOCK_SLACK).toFixed(6)}`,
+    // Half of the slack less than a frame: in a run of frames the first one kept is never later than that, so where a
+    // clip is split no picture is shown twice.
+    place: `setpts='PTS-if(lt(STARTT,${(moment + frame - CLOCK_SLACK / 2).toFixed(6)})${jump ? `+gt(STARTT,${(moment + CLOCK_HOLE).toFixed(6)})` : ''},STARTPTS,${moment.toFixed(6)}/TB)'`,
+  };
+}
+
+/** How far before the moment a jump to an absolute time stamp goes for sound, seconds: the first packet after it may lie a little late. */
+const SOUND_LEAD = 0.5;
+
+/** How the sound of a file of SEEK_BY_CLOCK is read where ffmpeg's plain seek misses it (soundRead). */
+export interface SoundRead {
+  /** Before '-t' and '-i'. */
+  seek: string[];
+  /**
+   * Seconds that the read begins before the moment asked for: they are read too (added to '-t') and dropped (soundSkip).
+   * Below 0: the sound begins that much after the moment, and the read counts from the sound.
+   */
+  skip: number;
+}
+
+/** Where a file's clock, its first picture track and its first sound track start (seconds, as ffprobe tells them). */
+interface Starts {
+  flv: boolean;
+  file: number;
+  /** Where a clip's place in the file is counted from (main/media.ts clockStart): the first of the two tracks; an .flv's: the file. */
+  origin: number;
+  video: number | null;
+  audio: number;
+}
+
+const starts = new Map<string, Promise<Starts | null>>();
+
+/** The Starts of `file`, probed once per version of it; null when they cannot be told, and for a file that is another container inside. */
+function startsOf(file: string): Promise<Starts | null> {
+  let key: string;
+  try {
+    const st = fs.statSync(file);
+    key = `${file}\n${st.size}\n${st.mtimeMs}`;
+  } catch {
+    return Promise.resolve(null);
+  }
+  let found = starts.get(key);
+  if (!found) {
+    found = run(ffprobePath(), ['-v', 'error', '-show_entries', 'stream=codec_type,start_time:format=start_time,format_name', '-of', 'json', file])
+      .then((r) => {
+        // A file that it cannot open (held by another program) ends it with 1, and it still prints an empty, valid answer.
+        if (r.code !== 0) throw new Error('ffprobe failed');
+        const j = JSON.parse(r.stdout.toString()) as { streams?: { codec_type?: string; start_time?: string }[]; format?: { start_time?: string; format_name?: string } };
+        const container = j.format?.format_name ?? '';
+        if (!CLOCK_CONTAINER.test(container)) return null;
+        const first = (type: string) => Number(j.streams?.find((s) => s.codec_type === type)?.start_time);
+        const [whole, video, audio] = [Number(j.format?.start_time), first('video'), first('audio')];
+        if (!Number.isFinite(whole) || !Number.isFinite(audio)) return null;
+        const flv = container === 'flv';
+        const picture = Number.isFinite(video) ? video : null;
+        return { flv, file: whole, origin: flv ? whole : Math.min(audio, picture ?? audio), video: picture, audio };
+      })
+      .catch(() => {
+        // Only this read goes on without them: a probe that failed once (a busy PC, a network folder) is asked again.
+        starts.delete(key);
+        return null;
+      });
+    starts.set(key, found);
+  }
+  return found;
+}
+
+/**
+ * How to read the sound of `file` from `at` seconds on where the plain seek (soundSeek) gives it from another place, or
+ * null where that is right: every container but those of SEEK_BY_CLOCK, and most reads of those too. Two cases:
+ *  - a transport or program stream whose sound does not begin the file (the picture comes first, another program or language does).
+ *    With the sound alone read, ffmpeg 6.1 corrects the file's start to the sound's and from then on counts the times
+ *    of a jump wrong by the whole start time stamp (1.4 s in most files; ts_offset in ffmpeg's log). A jump to
+ *    an absolute time stamp (-seek_timestamp) is not touched by it, and a read from the start counts from the sound;
+ *  - a file whose picture begins clearly after its sound (and the head of an .flv): a jump before the first picture goes
+ *    to that picture, and the sound before it is lost; a later one may land behind the first packets of the sound.
+ */
+export async function soundRead(file: string, at: number): Promise<SoundRead | null> {
+  if (!SEEK_BY_CLOCK.test(file)) return null;
+  const s = await startsOf(file);
+  if (!s) return null;
+  const { flv } = s;
+  // An .flv is not a stream whose start ffmpeg corrects.
+  const lead = flv ? 0 : s.audio - s.origin;
+  const picture = s.video === null ? 0 : s.video - s.origin;
+  const head = picture + (flv ? FLV_HEAD / 2 : 0);
+  // Up to 0.1 s nothing is lost: ffmpeg jumps 0.13 s ahead of the moment by itself.
+  const latePicture = flv ? at < head : picture > 0.1;
+  if (Math.abs(lead) < 2e-6 && (flv || Math.abs(s.audio - s.file) < 2e-6) && !latePicture) return null;
+  // Near the start: no jump at all. The times then count from the first sound (an .flv's from the file's start).
+  if (at < Math.max(head, lead) + 2 * SOUND_LEAD) return { seek: [], skip: at - lead };
+  return { seek: ['-seek_timestamp', '1', '-ss', (s.origin + at - SOUND_LEAD).toFixed(6)], skip: SOUND_LEAD };
+}
+
+/** The filters that begin a chain of sound read by `read`: what lies before the moment goes, and the moment is second 0. */
+export function soundSkip(read: SoundRead | null | undefined): string[] {
+  if (!read || Math.abs(read.skip) < 5e-7) return [];
+  const by = Math.abs(read.skip).toFixed(6);
+  return read.skip > 0 ? [`atrim=start=${by}`, `asetpts=PTS-${by}/TB`] : [`asetpts=PTS+${by}/TB`];
+}
+
+/** The '-t' that goes with `read` for `length` seconds of sound from the moment on. */
+export const soundLength = (read: SoundRead | null | undefined, length: number): number => (read ? Math.max(0.01, length + read.skip) : length);
 
 export const WARP_RATE = 48000;
 /** Frames in a grain (43 ms). */
@@ -412,6 +658,19 @@ function room(out: fs.WriteStream): Promise<void> {
   });
 }
 
+/** The second of a clip of `duration` at which its map (`sourceAt`, never falling) reaches source second `end`, where the sound read ends. */
+function heardUntil(sourceAt: (t: number) => number, duration: number, end: number): number {
+  if (sourceAt(duration) <= end) return duration;
+  let lo = 0;
+  let hi = duration;
+  for (let i = 0; i < 50; i++) {
+    const mid = (lo + hi) / 2;
+    if (sourceAt(mid) <= end) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
 export interface WarpJob {
   path: string;
   /** Source second at which the map begins. */
@@ -432,8 +691,12 @@ export interface WarpJob {
  * sound track still rejects, with ffmpeg's message. Once `signal` is aborted
  * the decode stops and the call rejects with 'cancelled'. `priority` lowers its
  * ffmpeg (the export's load, Settings → Performance).
+ * A decode that stops in the middle of the clip's sound rejects with SoundBroke when ffmpeg failed. When it ended
+ * as usual but the file broke off (READ_ERRORS), the rest of the clip is silent and `onCut` is told
+ * the second of the clip from which on. Sound that ends early for any other reason (a track shorter than the picture)
+ * is silent from there without a word, as without a curve.
  */
-export async function renderWarped(job: WarpJob, outFile: string, signal?: AbortSignal, priority?: LoadPriority): Promise<boolean> {
+export async function renderWarped(job: WarpJob, outFile: string, signal?: AbortSignal, priority?: LoadPriority, onCut?: (at: number) => void): Promise<boolean> {
   localInput(job.path);
   const segs = usableWarp(job.warp);
   // Not reached from an export, which lays out only clips with a usable curve.
@@ -442,6 +705,10 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
   const rate = WARP_RATE;
   const total = Math.max(1, Math.round(job.duration * rate));
   const sourceAt = (t: number) => job.sourceIn + warpSource(segs, job.from + t);
+  // Numbers so large that the curve's own sums overflow (a hand-made project file: a clip of 1e308 seconds) give no
+  // place in the file: the loop below would read nothing and never end, on awaits that are settled already, so that
+  // the process stops answering. Refused before anything is started.
+  if (!Number.isFinite(sourceAt(0)) || !Number.isFinite(sourceAt(job.duration))) throw new Error(SOUND_UNREADABLE);
   // A little before and after, so the first and last grains have something to lean on.
   const margin = (GRAIN + SEEK + 64) / rate;
   const first = Math.max(0, sourceAt(0) - margin);
@@ -449,22 +716,28 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
   // The decode below is taken to start at source second `first`. Sound that begins later in the
   // file gets silence from the seek point up to it (aresample's first_pts), instead of moving up.
   const late = (await soundLead(job.path)) - first > LATE_SOUND;
+  // Transport and program streams (and the head of an .flv) where the plain seek misses the moment.
+  const read = await soundRead(job.path, first);
   if (signal?.aborted) throw new Error('cancelled');
+  const af = [...soundSkip(read), ...(late ? [`aresample=${rate}:async=1:first_pts=0`] : [])];
   // The first sound track, as the mix ([N:a]) and the proxies take: left to itself
   // ffmpeg picks the default track or the one with the most channels.
   const proc = spawn(
     ffmpegPath(),
     [
-      '-hide_banner', '-loglevel', 'error', ...soundSeek(job.path, first), '-t', length.toFixed(6), '-i', job.path, '-map', '0:a:0', '-vn', '-sn', '-dn',
-      ...(late ? ['-af', `aresample=${rate}:async=1:first_pts=0`] : []),
+      '-hide_banner', '-loglevel', 'error', ...(read?.seek ?? soundSeek(job.path, first)), '-t', soundLength(read, length).toFixed(6), '-i', job.path, '-map', '0:a:0', '-vn', '-sn', '-dn',
+      ...(af.length ? ['-af', af.join(',')] : []),
       '-ac', '2', '-ar', String(rate), '-f', 'f32le', 'pipe:1',
     ],
     { windowsHide: true },
   );
   applyPriority(proc, priority);
   let stderr = '';
+  const readErrors = readErrorLines(job.path);
   proc.stderr?.on('data', (c: Buffer) => {
-    stderr = (stderr + c.toString()).slice(-4000);
+    const text = c.toString();
+    readErrors.add(text);
+    stderr = (stderr + text).slice(-4000);
   });
   const exited = new Promise<{ error: Error | null; code: number | null }>((resolve) => {
     proc.on('error', (e) => resolve({ error: e, code: null }));
@@ -516,6 +789,8 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
       if (signal?.aborted) throw new Error('cancelled');
       if (error) throw error;
       if (code !== 0) throw new Error(stderr.trim() || SOUND_UNREADABLE);
+      // Broken off before the clip's first sound: silent all through, and told as one that breaks off later.
+      if (job.duration > SOUND_END_SLACK && readErrors.said()) onCut?.(0);
       return false;
     }
 
@@ -526,6 +801,8 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
     });
     // Awaited only after the loop: until then a write error must not count as an unhandled rejection.
     finished.catch(() => undefined);
+    let broke: SoundBroke | null = null;
+    let cut: number | null = null;
     try {
       out.write(wavHeader(total, rate));
       for (;;) {
@@ -537,6 +814,14 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
         if (!block) break;
         if (block.length && !out.write(Buffer.from(block.buffer, block.byteOffset, block.byteLength))) await room(out);
         src.drop(stretch.keep());
+      }
+      // The decode ended by itself with the clip's end still to come: asked why before the kill below, whose code
+      // would mean nothing. One that gave all the clip needs is not asked.
+      const heard = ended ? heardUntil(sourceAt, job.duration, first + received / rate) : job.duration;
+      if (job.duration - heard > SOUND_END_SLACK && !out.errored && !signal?.aborted) {
+        const end = await exitWithin(exited);
+        if (end && !end.error && end.code !== 0) broke = new SoundBroke(job.path, heard, tailLog(stderr) || `ffmpeg exited with code ${end.code}`);
+        else if (end?.code === 0 && readErrors.said()) cut = heard;
       }
     } finally {
       out.end();
@@ -559,6 +844,8 @@ export async function renderWarped(job: WarpJob, outFile: string, signal?: Abort
     if (error) throw error;
     // Not reached for a sane decode (no frames ends above); kept as a guard.
     if (received === 0) throw new Error(stderr.trim() || SOUND_UNREADABLE);
+    if (broke) throw broke;
+    if (cut !== null) onCut?.(cut);
     return true;
   } finally {
     signal?.removeEventListener('abort', stop);

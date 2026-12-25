@@ -5,7 +5,8 @@ export const APP_NAME = 'Kadro';
 /** Window background and title bar colour (matches --bg in styles.css). */
 export const TITLE_BAR_COLOR = '#08080a';
 export const TITLE_BAR_SYMBOLS = '#c4c4cc';
-export const TITLE_BAR_HEIGHT = 44;
+/** The top bar's height in styles.css (.topbar): the native caption buttons are drawn this high. */
+export const TITLE_BAR_HEIGHT = 40;
 
 /** Project website (downloads and donations) and source repository. */
 export const SITE_URL = 'https://kadro.studio/';

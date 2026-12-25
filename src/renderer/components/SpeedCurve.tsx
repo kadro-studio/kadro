@@ -175,8 +175,7 @@ export function SpeedCurveEditor({ clip }: { clip: Clip }) {
   // A clip with no length has no place for the playhead (it would be drawn at NaN).
   const head = clip.duration > 0 && playhead >= clip.start && playhead <= clip.start + clip.duration ? (playhead - clip.start) / clip.duration : null;
 
-  const at = (e: { clientX: number; clientY: number }) => {
-    const b = contentBox(svg.current!);
+  const at = (e: { clientX: number; clientY: number }, b = contentBox(svg.current!)) => {
     return { x: (e.clientX - b.left) / b.width, y: ((e.clientY - b.top) / b.height) * H, px: 1 / b.width };
   };
 
@@ -350,7 +349,9 @@ export function SpeedCurveEditor({ clip }: { clip: Clip }) {
       // that ends where it began changes nothing. (Its speed is not rounded to 0.01× there, and neither the
       // 1× line nor a beat line pulls it.)
       if (Math.abs(ev.clientX - x0) >= 0.5 || Math.abs(ev.clientY - y0) >= 0.5) {
-        const m = at({ clientX: ev.clientX - dx, clientY: ev.clientY - dy });
+        // Read against the graph's place at the press: the header above takes a second line in a narrow panel when
+        // its range gets longer, and the graph moves down under a hand that did not move.
+        const m = at({ clientX: ev.clientX - dx, clientY: ev.clientY - dy }, b0);
         let v = vOf(m.y);
         // 1× is easy to hit exactly.
         if (Math.abs(yOf(v) - yOf(1)) < 5) v = 1;

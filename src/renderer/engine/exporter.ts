@@ -12,7 +12,9 @@ import { api } from '../api';
 import { t, type I18nKey } from '../i18n';
 import {
   mediaUrl,
+  SEEK_BY_CLOCK,
   type AudioSegment,
+  type DecoderSpec,
   type EncoderChoice,
   type ExportFormat,
   type ExportQuality,
@@ -21,9 +23,10 @@ import {
   type LoadSpec,
 } from '../../shared/api';
 import { clipEnd, emptySlot, mediaMap, projectDuration } from '../core/project';
-import { ffmpegWords, PROBLEM_TEXT, problemOf, WORKER_STOPPED, WRITE_PROBLEM_TEXT, writeProblemOf, type ReadProblem, type WriteProblem } from '../core/readProblem';
+import { codedFailure, decoderBreak, ffmpegWords, fileNameOf, PROBLEM_TEXT, problemOf, soundBroke, soundStops, WORKER_STOPPED, WRITE_PROBLEM_TEXT, writeProblemOf, type ReadProblem, type ReadStop, type WriteProblem } from '../core/readProblem';
 import { hasCurve, sourceTimeAt, warpSegments } from '../core/speed';
 import { audioPlan, resolveScene, tailLength, trimAudioPlan, type LayerPlan } from '../core/scene';
+import { formatDuration } from '../core/time';
 import { previewPath, type Clip, type MediaAsset, type MediaRuntime, type Project, type Track } from '../core/types';
 import { beatsForExport, musicWithoutBeats, projectUsesBeat, type ReadIssue } from '../store/beats';
 import { useEditor } from '../store/editor';
@@ -35,6 +38,8 @@ import { currentLoad, exportPace } from '../store/perf';
 
 /** How often a paused export looks whether it may go on (or was cancelled). */
 const PAUSE_POLL_MS = 50;
+/** An export that waits longer than this for its sound to be laid out and mixed says so ('sound'). */
+const SOUND_PHASE_MS = 1000;
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export interface ExportSettings {
@@ -54,8 +59,12 @@ export interface ExportSettings {
 }
 
 export interface ExportProgress {
-  /** 'beats': waiting for the beat of music that has only just arrived (before any frame). */
-  phase: 'beats' | 'render' | 'finish';
+  /**
+   * 'beats': waiting for the beat of music that has only just arrived (before any frame). 'sound': the main process
+   * still prepares the sound before the encoder starts: it lays out clips on a speed curve and mixes a long project in
+   * groups (after 'beats', before any frame).
+   */
+  phase: 'beats' | 'sound' | 'render' | 'finish';
   frame: number;
   total: number;
   fps: number;
@@ -87,6 +96,11 @@ export interface ExportOutcome extends ExportResult {
    * left them out: their names, each once.
    */
   unreadable?: string[];
+  /**
+   * The files that broke off in the middle of a clip (damaged or incomplete), in the order of time: the export is
+   * finished, with the clip's last picture held or its sound (of a clip on a speed curve) missing from `at` on.
+   */
+  stops?: ReadStop[];
   /**
    * A failed export: the file that could not be read or written, and why, or what the encoder
    * said when Kadro cannot name why (`error` says it in words).
@@ -180,8 +194,10 @@ export function withGridsFrom(asked: Project, now: Project): Project {
 /** Codes the main process sends instead of words, and the words. */
 const ERROR_CODES: [string, I18nKey][] = [['KADRO_SOUND_UNREADABLE', 'export.soundUnreadable']];
 
-/** An export's error message with the main process's codes in words. */
+/** An export's error message with the main process's codes in words; for a code of codedFailure, its text alone. */
 export function errorText(message: string): string {
+  const coded = codedFailure(message);
+  if (coded) return t(coded.key, coded.params);
   let s = message;
   for (const [code, key] of ERROR_CODES) if (s.includes(code)) s = s.split(code).join(t(key));
   return s;
@@ -217,10 +233,34 @@ export interface EncoderFailure {
   said: string;
 }
 
-export type ExportFailure = ReadFailure | WriteFailure | EncoderFailure;
+/**
+ * The reading of a file broke off in the middle of a clip, at timeline second `at`: the decoder crashed or was ended
+ * (export.readBroke), or the file is no longer there (`gone`, export.readGone). Said the same for its picture and for
+ * the sound of a clip on a speed curve.
+ */
+export interface BreakFailure {
+  what: 'broke';
+  name: string;
+  at: number;
+  gone?: boolean;
+}
+
+/**
+ * What the main process told by a code of its own (core/readProblem.ts codedFailure): a clip's numbers that cannot be
+ * right, a temp folder without room. The text and what it names; neither the export's file nor the encoder is to blame.
+ */
+export interface CodedFailure {
+  what: 'code';
+  key: I18nKey;
+  params?: Record<string, string>;
+}
+
+export type ExportFailure = ReadFailure | WriteFailure | EncoderFailure | CodedFailure | BreakFailure;
 
 /** A failure in words: "Could not read the frames of “clip.mp4”: the file is damaged or cannot be opened". */
 function failureText(f: ExportFailure): string {
+  if (f.what === 'code') return t(f.key, f.params);
+  if (f.what === 'broke') return f.gone ? t('export.readGone', { name: f.name }) : t('export.readBroke', { name: f.name, time: formatDuration(f.at) });
   if (f.what === 'output') return t('export.writeFailed', { name: f.name, reason: t(WRITE_PROBLEM_TEXT[f.problem]) });
   if (f.what === 'encoder') return f.said ? t('export.encoderFailed', { err: f.said }) : t('export.workerStopped');
   const reason = t(PROBLEM_TEXT[f.problem]);
@@ -241,15 +281,15 @@ function encoderSaid(said: string): EncoderFailure {
   return { what: 'encoder', said: ENCODER_SILENT.test(said.trim()) ? '' : ffmpegWords(said) };
 }
 
-/** The outcome of an export the encoder failed (`said`: its words, which go to the console in full). */
-function encoderFailed(f: WriteFailure | EncoderFailure, said: string): ExportOutcome {
+/** The outcome of an export that failed in the main process (`said`: its words or the encoder's, which go to the console in full). */
+function encoderFailed(f: WriteFailure | EncoderFailure | CodedFailure, said: string): ExportOutcome {
   console.warn(`Kadro: the export failed: ${said}`);
   return { ok: false, error: failureText(f), failure: f };
 }
 
 /** The error a file that cannot be read ends the export with. */
 class FileFailed extends Error {
-  constructor(readonly failure: ReadFailure) {
+  constructor(readonly failure: ReadFailure | BreakFailure) {
     super(failureText(failure));
   }
 }
@@ -400,6 +440,24 @@ export function yuvMatrix(m: MediaAsset): YuvMatrix {
   return m.height >= 720 ? 'bt709' : 'bt601';
 }
 
+/**
+ * Frames that may be missing at the very end of a clip whose decoder failed, with nothing said: the last picture is
+ * held. A picture commonly ends a frame or a few before its file does (its sound is a little longer, the clip's length
+ * was rounded up), so a clip of the whole file asks for pictures that never were; and five frames, a sixth of a second
+ * at 30 a second, are not seen to stand still. From the sixth on the person is told.
+ */
+const HOLD_FRAMES = 5;
+
+/** What of the project an ExportProvider draws, and how it takes a decoder that stops in mid-clip. */
+interface ProviderPart {
+  /** The timeline second at which the last frame asked for ends: a clip needs no picture from there on. */
+  end: number;
+  /** Seconds of picture that may be missing at a clip's end (HOLD_FRAMES). */
+  hold: number;
+  /** The check before export: it notes a decoder that crashed (ReadStop.broke) instead of failing. */
+  check?: boolean;
+}
+
 interface DecoderState {
   id: string;
   index: number;
@@ -421,6 +479,8 @@ class ExportProvider implements SourceProvider {
   private tracks = new Map<string, Track>();
   /** Video codec of each transparent media: it picks the decoder that keeps the alpha plane. */
   private codecs = new Map<string, Promise<string | undefined>>();
+  /** The clock of each media that is read by its time stamps (SEEK_BY_CLOCK). */
+  private clocks = new Map<string, Promise<DecoderSpec['clock']>>();
   /** Set by dispose: a decoder that opens afterwards (a cancelled prepare going on) closes at once. */
   private disposed = false;
   /** Media whose file was not found where a frame needed its picture (left out, as 0.4.1 left it out): their names. */
@@ -431,6 +491,10 @@ class ExportProvider implements SourceProvider {
   private badImages = new Set<string>();
   /** Images that could not be read where a frame needed their picture (left out, as 0.4.1 left them out): their names. */
   private notRead = new Map<string, string>();
+  /** Files whose reading broke off in the middle of a clip, by path: the first time of each. */
+  private stops = new Map<string, ReadStop>();
+  /** The first frame of each such clip that has no picture of its own (its decoder's count). */
+  private stoppedAt = new Map<string, number>();
 
   constructor(
     private readonly project: Project,
@@ -438,6 +502,7 @@ class ExportProvider implements SourceProvider {
     private readonly runtime: Record<string, MediaRuntime>,
     private readonly fps: number,
     private readonly scale: number,
+    private readonly part: ProviderPart,
     private readonly load?: LoadSpec,
   ) {
     for (const tr of project.tracks) for (const c of tr.clips) this.tracks.set(c.id, tr);
@@ -478,6 +543,36 @@ class ExportProvider implements SourceProvider {
     return [...new Set(this.notRead.values())];
   }
 
+  /** The files whose reading broke off in the middle of a clip, each once with its first time, in the order of time. */
+  readStops(): ReadStop[] {
+    return [...this.stops.values()].sort((a, b) => a.at - b.at);
+  }
+
+  /** True when one of `plans` shows the last picture of a clip whose reading broke off before this frame. */
+  standsStill(plans: LayerPlan[]): boolean {
+    return plans.some((p) => Math.round(p.localTime * this.fps) >= (this.stoppedAt.get(p.clip.id) ?? Infinity));
+  }
+
+  /**
+   * The decoder of `clip` stopped before a frame the clip needs (`how`: core/readProblem.ts decoderBreak). Its last
+   * picture is held from here on: with nothing said when only the clip's end is missing (HOLD_FRAMES), else noted for
+   * the result (a damaged or incomplete file). Throws when the export has to stop: the decoder crashed, or the file is
+   * gone. Never through leaveOut, which would freeze every clip of the file, those read whole too.
+   */
+  private async decoderStopped(dec: DecoderState, clip: Clip, m: MediaAsset, how: 'broke' | 'short', said: string): Promise<void> {
+    dec.ended = true;
+    const at = clip.start + (dec.index + 1) / this.fps;
+    if (Math.min(dec.until, this.part.end) - at <= this.part.hold + 1e-6) return;
+    console.warn(`Kadro: reading ${m.path} broke off at ${at.toFixed(3)} s of the timeline: ${said}`);
+    if (how === 'short' && (await notThere(m.path, false))) {
+      throw new FileFailed(this.part.check ? { what: 'frames', name: m.name, problem: 'notFound' } : { what: 'broke', name: m.name, at, gone: true });
+    }
+    if (how === 'broke' && !this.part.check) throw new FileFailed({ what: 'broke', name: m.name, at });
+    this.stoppedAt.set(clip.id, dec.index + 1);
+    const known = this.stops.get(m.path);
+    if (!known || at < known.at) this.stops.set(m.path, { what: 'picture', name: m.name, at, ...(how === 'broke' ? { broke: true } : {}) });
+  }
+
   /** Leaves the picture of `m` out of the export: its file is not there (named under the result). */
   private leaveOut(m: MediaAsset): void {
     if (this.notFound.has(m.id)) return;
@@ -505,6 +600,7 @@ class ExportProvider implements SourceProvider {
     const first = Math.max(0, Math.round(plan.localTime * this.fps));
     const skip = first / this.fps;
     const codec = m.hasAlpha ? await this.codecOf(m) : undefined;
+    const clock = SEEK_BY_CLOCK.test(m.path) ? await this.clockOf(m) : undefined;
     const id = await mediaWorker.decoderOpen({
       path: m.path,
       sourceIn: sourceTimeAt(clip, skip),
@@ -516,6 +612,7 @@ class ExportProvider implements SourceProvider {
       duration: clip.duration + extra - skip,
       format: m.hasAlpha ? 'yuva420p' : 'yuv420p',
       ...(codec ? { codec } : {}),
+      ...(clock ? { clock } : {}),
       ...(this.load ? { load: this.load } : {}),
     });
     if (this.disposed) {
@@ -549,6 +646,23 @@ class ExportProvider implements SourceProvider {
       this.codecs.set(m.id, codec);
     }
     return codec;
+  }
+
+  /**
+   * Where the clock of media `m` starts and how long its pictures last, for a file whose clips are found by time stamps.
+   * Probed anew for each export, so a file changed on disk never gets an old answer. None when the probe fails or tells
+   * no start: the decoder then seeks as it always did, and the clip may start late.
+   */
+  private clockOf(m: MediaAsset): Promise<DecoderSpec['clock']> {
+    let clock = this.clocks.get(m.id);
+    if (!clock) {
+      clock = api.probe(m.path).then(
+        (p) => (p.startTime === undefined ? undefined : { start: p.startTime, frame: 1 / p.fps }),
+        () => undefined,
+      );
+      this.clocks.set(m.id, clock);
+    }
+    return clock;
   }
 
   private async readFrame(dec: DecoderState): Promise<Uint8Array | null> {
@@ -585,6 +699,11 @@ class ExportProvider implements SourceProvider {
       } catch (e) {
         if (!aboutTheFile(e)) throw decodeError(e, m);
         const said = withoutIpcPrefix(e.message);
+        const how = decoderBreak(said);
+        if (how) {
+          await this.decoderStopped(dec, clip, m, how, said);
+          break;
+        }
         // Gone since it was imported or the project opened (the decoder says so before its first frame):
         // the layer is left out, as 0.4.1 left it out, and the file named under the result.
         if ((await problemWith(m.path, said)) === 'notFound') {
@@ -649,6 +768,17 @@ class ExportProvider implements SourceProvider {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    const ids = [...this.decoders.values()].map((d) => d.id);
+    this.decoders.clear();
+    this.frames.clear();
+    await Promise.allSettled(ids.map((id) => mediaWorker.decoderClose(id)));
+  }
+
+  /**
+   * Closes every decoder but keeps the provider (its images too): the next frame opens its clips afresh, seeking to its
+   * own time. For a jump ahead (renderStills), which reading on would decode the whole way.
+   */
+  async closeDecoders(): Promise<void> {
     const ids = [...this.decoders.values()].map((d) => d.id);
     this.decoders.clear();
     this.frames.clear();
@@ -786,14 +916,28 @@ export async function runExport(
     }).catch((e: unknown) => {
       throw encoderError(e);
     });
-    jobId = await watch.race(starting);
+    // Before the encoder starts, the sound of clips on a speed curve is laid out and hundreds of clips are mixed in
+    // groups (main/render.ts mixSegments, mixGroups): seconds, or a minute and more, with no frame to count. Told after
+    // a moment, so that an export of a few plain clips normally does not show it.
+    let mixing = false;
+    const mixTimer = setTimeout(() => {
+      if (!soundFiles.length || token.cancelled) return;
+      mixing = true;
+      onProgress({ phase: 'sound', frame: 0, total, fps: 0, etaSeconds: 0 });
+    }, SOUND_PHASE_MS);
+    try {
+      jobId = await watch.race(starting);
+    } finally {
+      clearTimeout(mixTimer);
+    }
+    if (mixing && hasVideo && !token.cancelled) onProgress({ phase: 'render', frame: 0, total, fps: 0, etaSeconds: 0 });
     if (token.cancelled) throw new Error('cancelled');
     if (hasVideo) {
       const scale = settings.height / project.settings.height;
       const canvas = document.createElement('canvas');
       comp = new Compositor(canvas);
       comp.resize(settings.width, settings.height);
-      provider = new ExportProvider(project, media, s.runtime, fps, scale, load);
+      provider = new ExportProvider(project, media, s.runtime, fps, scale, { end: rangeEnd, hold: HOLD_FRAMES / fps }, load);
       await watch.race(provider.preloadImages());
       const luts = new Set(project.tracks.flatMap((tr) => tr.clips.flatMap((c) => (c.lut ? [c.lut.path] : []))));
       await watch.race(Promise.all([...luts].map(loadLut)));
@@ -883,7 +1027,9 @@ export async function runExport(
     }
     const missing = provider?.missingFiles() ?? [];
     const unreadable = provider?.unreadableFiles() ?? [];
-    return { ...result, stats, ...(beatErrors.length ? { beatErrors } : {}), ...(missing.length ? { missing } : {}), ...(unreadable.length ? { unreadable } : {}) };
+    const { soundCuts, ...done } = result;
+    const stops = [...(provider?.readStops() ?? []), ...soundStops(soundCuts, rangeStart, project.media)].sort((a, b) => a.at - b.at);
+    return { ...done, stats, ...(beatErrors.length ? { beatErrors } : {}), ...(missing.length ? { missing } : {}), ...(unreadable.length ? { unreadable } : {}), ...(stops.length ? { stops } : {}) };
   } catch (e) {
     // The encoder goes first: a frame it no longer reads would keep its send waiting for ever.
     // A failing clean-up must not hide the real error, nor keep the export from ending.
@@ -900,6 +1046,16 @@ export async function runExport(
     if (e instanceof FileFailed) return { ok: false, error: e.message, failure: e.failure };
     // What the encoder said (not a stopped worker, a cancel or a path the main process does not open: aboutTheFile).
     const said = e instanceof Error && fromEncoder.has(e) && aboutTheFile(e) ? withoutIpcPrefix(msg) : null;
+    // The sound of a clip on a speed curve broke off while it was laid out: the file named, and where on the timeline.
+    const cut = said === null ? null : soundBroke(said);
+    if (cut) {
+      console.warn(`Kadro: the export could not read the sound of ${cut.path} to the end: ${said}`);
+      const failure: BreakFailure = { what: 'broke', name: fileNameOf(cut.path, project.media), at: rangeStart + cut.at, ...(cut.gone ? { gone: true } : {}) };
+      return { ok: false, error: failureText(failure), failure };
+    }
+    // A code of the main process with a text of its own (the temp folder, a clip's numbers): that text and nothing else.
+    const coded = said === null ? null : codedFailure(said);
+    if (coded) return encoderFailed({ what: 'code', ...coded }, msg);
     // The export's file could not be written: said in words naming it.
     const output = said === null ? null : writeFailure(said, settings.outPath);
     if (output) return encoderFailed(output, msg);
@@ -917,5 +1073,61 @@ export async function runExport(
     watch.stop();
     if (provider) await within(provider.dispose(), token.cancelled ? CANCEL_CLEANUP_MS : CLEANUP_MS);
     comp?.dispose();
+  }
+}
+
+/** Decoder rate of renderStills (stills every 0.1 s read on), and the step ahead from which it seeks instead. */
+const STILL_FPS = 10;
+const STILL_JUMP = 2;
+
+/**
+ * Small stills of the project at timeline times, drawn by the export's own code (decoders, compositor, fonts, LUTs;
+ * no motion blur), for the pre-export check (batch B, B1b). Each group is read in order; `each` gets a still's rgba
+ * pixels (rows bottom-up), and whether a clip in it only holds its last picture because the reading of its file broke
+ * off (`onStop` is told each of those files at the end), and returns true to skip the rest of its group. A step back, or ahead by more than
+ * STILL_JUMP, reopens the decoders at the new time (one seek each). `end`: where the export will end; a clip needs no
+ * picture from there on, so what is missing just before it is no more worth a word than in the export. Rejects with 'cancelled' once the token is set;
+ * the decoders are closed whatever happens. Nothing here touches an export.
+ */
+export async function renderStills(
+  project: Project,
+  runtime: Record<string, MediaRuntime>,
+  size: { width: number; height: number },
+  groups: number[][],
+  each: (group: number, t: number, rgba: Uint8Array, stopped: boolean) => boolean | void,
+  token: CancelToken,
+  onStop?: (s: ReadStop) => void,
+  end = Infinity,
+): Promise<void> {
+  const media = mediaMap(project);
+  await loadProjectFonts(project);
+  const luts = new Set(project.tracks.flatMap((tr) => tr.clips.flatMap((c) => (c.lut ? [c.lut.path] : []))));
+  await Promise.all([...luts].map(loadLut));
+  if (token.cancelled) throw new Error('cancelled');
+  const scale = size.height / project.settings.height;
+  const comp = new Compositor(document.createElement('canvas'));
+  comp.resize(size.width, size.height);
+  // As much may be missing at a clip's end as in the export, and the still that its time is rounded to.
+  const hold = HOLD_FRAMES / project.settings.fps + 1 / STILL_FPS;
+  const provider = new ExportProvider(project, media, runtime, STILL_FPS, scale, { end, hold, check: true });
+  try {
+    await provider.preloadImages();
+    for (let g = 0; g < groups.length; g++) {
+      let last = -Infinity;
+      for (const t of groups[g]) {
+        if (token.cancelled) throw new Error('cancelled');
+        if (t < last || t - last > STILL_JUMP) await provider.closeDecoders();
+        last = t;
+        const plans = resolveScene(project, t, media, 0, project.settings.fps);
+        await provider.prepare(plans);
+        if (token.cancelled) throw new Error('cancelled');
+        comp.render(buildItems(project, plans, media, provider, scale, 'chk:'), project.settings);
+        if (each(g, t, comp.finishReadback(comp.beginReadback('rgba')), provider.standsStill(plans))) break;
+      }
+    }
+    for (const s of provider.readStops()) onStop?.(s);
+  } finally {
+    await within(provider.dispose(), token.cancelled ? CANCEL_CLEANUP_MS : CLEANUP_MS);
+    comp.dispose();
   }
 }

@@ -247,6 +247,11 @@ function wantsEditingProxy(m: MediaAsset): boolean {
   return usePrefs.getState().autoProxy && isHeavy(m) && rt?.status === 'ready' && !rt.proxyRequired && !rt.proxyPath;
 }
 
+/** The editing proxies of what is in the project already: automatic proxies were turned on after it was analysed (store/weakpc.ts). */
+export function makeEditingProxies(): void {
+  for (const m of useEditor.getState().project.media) if (wantsEditingProxy(m)) void createEditingProxy(m.id);
+}
+
 /** Kadro's own background removal: work/<stamp>-<name>-nobg.webm (ai/tasks.ts removeBackground). */
 const REMOVED_BACKGROUND = /[\\/]work[\\/][0-9a-z]+-[^\\/]*-nobg\.webm$/i;
 
