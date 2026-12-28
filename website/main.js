@@ -21,7 +21,7 @@
     'hero.badge': 'Free · source on GitHub · version <span data-version></span>',
     'hero.title': 'Video editing without watermarks, subscriptions or licences',
     'hero.lead':
-      'Kadro is a free video editor for Windows. Everything others charge for — a multi-track timeline, colour grading, chroma key, AI subtitles and background removal — available to everyone, for good.',
+      'Kadro is a free video editor for Windows. Everything others charge for — a multi-track timeline, colour grading, chroma key, AI subtitles and background removal — available to everyone.',
     'cta.installer': 'Download for Windows',
     'cta.portable': 'Portable version',
     'cta.meta': 'Windows 10 / 11 · 64-bit · about 160 MB · no sign-up',
@@ -138,7 +138,7 @@
     "nav.download": "Завантажити",
     "hero.badge": "Безкоштовно · код на GitHub · версія <span data-version></span>",
     "hero.title": "Монтаж без водяних знаків, підписок і ліцензій",
-    "hero.lead": "Kadro — безкоштовний відеоредактор для Windows. Усе, за що інші просять гроші: багатодоріжковий таймлайн, кольорокорекція, хромакей, ШІ-субтитри та видалення фону — доступно кожному й назавжди.",
+    "hero.lead": "Kadro — безкоштовний відеоредактор для Windows. Усе, за що інші просять гроші: багатодоріжковий таймлайн, кольорокорекція, хромакей, ШІ-субтитри та видалення фону — доступно кожному.",
     "cta.installer": "Завантажити для Windows",
     "cta.portable": "Portable-версія",
     "cta.meta": "Windows 10 / 11 · 64-біт · близько 160 МБ · без реєстрації",
