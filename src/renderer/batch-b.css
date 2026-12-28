@@ -1,7 +1,7 @@
-/* Batch B (global update): styles of the new UI of the batch. One file, existing CSS variables only.
+/* The command palette, the safe-zones overlay and the pre-export check. Existing CSS variables only.
    The shapes follow the restyled windows of styles.css: flat panels, 6 px corners, --text-meta for hint texts. */
 
-/* B4: command palette (Ctrl+K) */
+/* Command palette (Ctrl+K) */
 .cp-backdrop {
   position: fixed;
   inset: 0;
@@ -85,7 +85,7 @@
   color: var(--text-dim);
 }
 
-/* B1a: safe-zones overlay, laid over the rendered frame inside .preview-stage */
+/* Safe-zones overlay, laid over the rendered frame inside .preview-stage */
 .sz {
   position: absolute;
   z-index: 3;
@@ -115,10 +115,17 @@
   border-radius: calc(4px * var(--r));
   /* Clicks go through to the preview (titles often sit here); the label itself says when a zone is approximate. */
   pointer-events: none;
-  white-space: nowrap;
+  /* A name that does not fit on one line goes onto a second one, so the word that marks an approximate zone stays whole;
+     only in a picture narrower than that word is a line cut. */
+  white-space: normal;
+  /* It starts at the edge of the left zone (about 6 % of the picture at most) and 6 px; the same 6 px stay free at the
+     right edge of the picture. */
+  max-width: calc(94% - 12px);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* B1b: pre-export check in the export dialog */
+/* Pre-export check in the export dialog */
 .pc {
   display: flex;
   flex-direction: column;

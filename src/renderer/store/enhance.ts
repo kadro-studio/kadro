@@ -61,14 +61,27 @@ function clipMedia(clipId: string) {
 }
 
 /**
+ * For a tool that is about to change these clips: true, with a toast that says so, when one of them is on
+ * a locked track. The tool then changes nothing at all, not the others either. It is asked before the tool
+ * asks, reads or makes anything, and once more right before the change when the tool waited in between.
+ */
+function stoppedByLock(clipIds: string[]): boolean {
+  const p = useEditor.getState().project;
+  if (!clipIds.some((id) => findClip(p, id)?.track.locked)) return false;
+  toast(t('dyn.clipLocked'), 'error');
+  return true;
+}
+
+/**
  * Replaces a video clip's source with a stabilised copy of the part it plays (plus handles). Aborting
  * `signal` stops the calculation: then, as after a failure, the project is left as it was, and no
- * toast is shown.
+ * toast is shown. Its linked sound is not touched, so only the clip's own track may stop it.
  */
 export async function stabilizeClip(clipId: string, opts: StabilizeOptions, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<boolean> {
   const found = clipMedia(clipId);
   if (!found || found.clip.type !== 'video') return false;
   const { clip, m, label } = found;
+  if (stoppedByLock([clipId])) return false;
   if (!(await confirmTransparent(m, 'enh.stabilize')) || clipsChanged([clip], 'enh.stabilize')) return false;
   const used = clip.duration * clip.speed;
   const head = Math.min(HANDLE, clip.in);
@@ -82,7 +95,7 @@ export async function stabilizeClip(clipId: string, opts: StabilizeOptions, onPr
     const name = taggedName(label, 'enh.stabilized');
     const [asset] = await importFiles([out], name);
     // Cancelled while the copy was imported: it stays in the media (the import's own step), unused.
-    if (!asset || task.cancelled() || clipsChanged([clip], 'enh.stabilize')) return false;
+    if (!asset || task.cancelled() || clipsChanged([clip], 'enh.stabilize') || stoppedByLock([clipId])) return false;
     // The copy holds the file from clip.in - head on, sound included: the beat grid moves with it.
     const timing = { offset: clip.in - head, length: used + head + tail };
     edit((d) =>
@@ -115,6 +128,8 @@ export async function stabilizeClip(clipId: string, opts: StabilizeOptions, onPr
  * stays with the original file (moved to a linked audio clip when needed).
  * Aborting `signal` stops the calculation: then, as after a failure, the
  * project is left as it was. Moving the sound and the swap are one undo step.
+ * Linked clips stay as they are (the sound it hands over goes to an unlocked
+ * track), so only the clip's own track may stop it.
  */
 export async function smoothSlowMotion(
   clipId: string,
@@ -125,6 +140,7 @@ export async function smoothSlowMotion(
   const found = clipMedia(clipId);
   if (!found || found.clip.type !== 'video') return false;
   const { clip, m, label } = found;
+  if (stoppedByLock([clipId])) return false;
   const range = speedRange(clip);
   if (range.min > 0.98) {
     // A smoothed clip plays its copy at about normal speed: it is smooth already, not too fast.
@@ -178,7 +194,7 @@ export async function smoothSlowMotion(
     if (task.cancelled()) return false;
     const [asset] = await importFiles([out], name);
     // Cancelled while the copy was imported: it stays in the media (that is the import's own step), unused.
-    if (!asset || task.cancelled() || clipsChanged([clip], 'enh.slowmo')) return false;
+    if (!asset || task.cancelled() || clipsChanged([clip], 'enh.slowmo') || stoppedByLock([clipId])) return false;
     // The smooth copy is silent: a video carrying its own sound hands it to a linked audio clip, in the same step.
     const sound = prepareDetach(useEditor.getState().project, clipId);
     edit((d) => {
@@ -210,11 +226,13 @@ export async function smoothSlowMotion(
 /**
  * Replaces a clip's source with a copy of its file whose sound is cleaned. Aborting `signal` stops
  * the calculation: then, as after a failure, the project is left as it was, and no toast is shown.
+ * Only this clip gets the copy, so only its own track may stop it.
  */
 export async function denoiseClip(clipId: string, opts: DenoiseOptions, onProgress?: (p: number) => void, signal?: AbortSignal): Promise<boolean> {
   const found = clipMedia(clipId);
   if (!found || !clipHasAudio(found.clip, mediaMap(useEditor.getState().project))) return false;
   const { m, label } = found;
+  if (stoppedByLock([clipId])) return false;
   const task = startTask(onProgress, signal);
   try {
     if (task.cancelled()) return false;
@@ -224,7 +242,7 @@ export async function denoiseClip(clipId: string, opts: DenoiseOptions, onProgre
     const name = taggedName(label, 'enh.denoised');
     const [asset] = await importFiles([out], name);
     // Cancelled while the copy was imported: it stays in the media (the import's own step), unused.
-    if (!asset || task.cancelled()) return false;
+    if (!asset || task.cancelled() || stoppedByLock([clipId])) return false;
     // The cleaned copy is the whole file on the same time base (main/media.ts denoise keeps the sound
     // where it was): it keeps the beat grid as well.
     edit((d) => swapClipMedia(d, clipId, asset.id, (c) => void (c.name = name), { offset: 0 }));
@@ -241,11 +259,19 @@ export async function denoiseClip(clipId: string, opts: DenoiseOptions, onProgre
 
 /**
  * Sets clip volume so each clip's source reaches `target` LUFS, keeping the true
- * peak under -1 dBTP. Non-destructive: only the clip gain changes.
+ * peak under -1 dBTP. Non-destructive: only the clip gain changes. Returns the
+ * number of clips changed; null when a clip on a locked track stopped it (told
+ * already, see stoppedByLock).
  */
-export async function normalizeLoudness(clipIds: string[], target: number, onProgress?: (p: number) => void): Promise<number> {
+export async function normalizeLoudness(clipIds: string[], target: number, onProgress?: (p: number) => void): Promise<number | null> {
   const gains = new Map<string, number>();
   const media = mediaMap(useEditor.getState().project);
+  // A clip without sound is passed over below: its track does not matter.
+  const heard = clipIds.filter((id) => {
+    const found = clipMedia(id);
+    return !!found && clipHasAudio(found.clip, media);
+  });
+  if (stoppedByLock(heard)) return null;
   let done = 0;
   for (const id of clipIds) {
     const found = clipMedia(id);
@@ -258,13 +284,14 @@ export async function normalizeLoudness(clipIds: string[], target: number, onPro
           gains.set(id, clamp(10 ** (db / 20), 0.05, MAX_VOLUME));
         }
       } catch (e) {
-        // The clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3, round 2e).
+        // The clip named, why in a few words; ffmpeg's lines to the console.
         toast(toolFailText(e, found.label), 'error');
       }
     }
     onProgress?.(++done / clipIds.length);
   }
   if (gains.size === 0) return 0;
+  if (stoppedByLock([...gains.keys()])) return null;
   edit((d) => {
     for (const tr of d.tracks) {
       for (const c of tr.clips) {

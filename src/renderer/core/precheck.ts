@@ -1,11 +1,11 @@
-// Pre-export check (batch B, B1b; design-b1b.md), the pure part: thresholds, what a small still shows, text in covered
+// Pre-export check, the pure part: thresholds, what a small still shows, text in covered
 // zones, and the findings. No DOM and no store: the unit check runs it in Node.
 import { contentSize, layerBox, pointInBox, type Box } from './geometry';
 import { propValue } from './keyframes';
 import { resolveScene, type LayerPlan } from './scene';
 import type { Clip, MediaAsset, Project } from './types';
 
-/** Thresholds and sampling (design-b1b.md says why). */
+/** Thresholds and sampling. */
 export const PC = {
   /** Silence at the start: at least this long (s). */
   silenceMin: 0.5,
@@ -50,8 +50,8 @@ export const PC = {
 } as const;
 
 /**
- * Length limits of the export presets, in seconds, by preset id. Neither the presets nor the update docs state a
- * platform's limit (2026-12-19), so none is set: add one with its source once the owner gives it.
+ * Length limits of the export presets, in seconds, by preset id. Empty: no platform's limit is known here from a
+ * source that can be named, so the check says nothing about the length. A limit added here should name its source.
  */
 export const PRESET_LIMITS: Readonly<Record<string, number>> = {};
 

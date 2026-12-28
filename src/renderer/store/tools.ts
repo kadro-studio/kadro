@@ -8,8 +8,8 @@ import { rippleDelete } from '../core/edit';
 import { partnersOf, splitLinked } from '../core/links';
 import { clipBeats } from '../core/rhythm';
 import { localAtSource, sourceTimeAt } from '../core/speed';
-import { snapToFrame } from '../core/time';
-import type { Keyframe } from '../core/types';
+import { EPS, snapToFrame } from '../core/time';
+import type { Clip, Keyframe, Project } from '../core/types';
 import { getWaveform } from '../engine/waveforms';
 import { t } from '../i18n';
 import { edit, select, toast, useEditor } from './editor';
@@ -20,26 +20,62 @@ import { clipLabel } from '../core/clipNames';
 
 const st = () => useEditor.getState();
 
-/** Splits a video clip wherever the picture cuts to a new shot. Returns the number of cuts. */
-export async function splitAtScenes(clipId: string, sensitivity: number): Promise<number> {
+/**
+ * The clips that cuts inside `clip` may change: the clip and, with linking on, its partners that play
+ * during it. A partner that lies wholly before or after it is neither cut nor moved.
+ */
+function cutTogether(p: Project, clip: Clip): string[] {
+  const partners = st().linking ? partnersOf(p, clip) : [];
+  return [clip.id, ...partners.filter((x) => x.clip.start < clipEnd(clip) - EPS && clipEnd(x.clip) > clip.start + EPS).map((x) => x.clip.id)];
+}
+
+/**
+ * For a tool that is about to change these clips: true, with a toast that says so, when one of them is on
+ * a locked track (as in enhance.ts). Asked before the tool reads anything, and once more right before the
+ * change when the tool waited in between.
+ */
+function stoppedByLock(clipIds: string[]): boolean {
+  const p = st().project;
+  if (!clipIds.some((id) => findClip(p, id)?.track.locked)) return false;
+  toast(t('dyn.clipLocked'), 'error');
+  return true;
+}
+
+/**
+ * The same check for a tool that cuts `clipId`: one half of a linked pair is never cut
+ * alone because the other half is on a locked track.
+ */
+function cutStoppedByLock(clipId: string): boolean {
+  const p = st().project;
+  const f = findClip(p, clipId);
+  return !!f && stoppedByLock(cutTogether(p, f.clip));
+}
+
+/**
+ * Splits a video clip wherever the picture cuts to a new shot. Returns the number of cuts; null when a
+ * locked track stopped it (told already).
+ */
+export async function splitAtScenes(clipId: string, sensitivity: number): Promise<number | null> {
   const p = st().project;
   const f = findClip(p, clipId);
   const m = f?.clip.mediaId ? mediaMap(p).get(f.clip.mediaId) : undefined;
   if (!f || !m || f.clip.type !== 'video') return 0;
   const { clip } = f;
+  if (cutStoppedByLock(clipId)) return null;
   // Higher sensitivity → lower scene-score threshold.
   const threshold = 0.55 - (Math.max(0, Math.min(100, sensitivity)) / 100) * 0.4;
   let cuts: number[];
   try {
     cuts = await api.detectScenes(m.path, clip.in, clip.duration * clip.speed, threshold);
   } catch (e) {
-    // The clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3, round 2e).
+    // The clip named, why in a few words; ffmpeg's lines to the console.
     toast(toolFailText(e, clipLabel(p, clip)), 'error');
     return 0;
   }
   const fps = p.settings.fps;
   const times = cuts.map((s) => snapToFrame(clip.start + localAtSource(clip, s), fps)).filter((x) => x > clip.start && x < clipEnd(clip));
   if (times.length === 0) return 0;
+  if (cutStoppedByLock(clipId)) return null;
   const ids: string[] = [clipId];
   const linked = useEditor.getState().linking;
   edit((d) => {
@@ -87,18 +123,20 @@ export function findPauses(pcm: Float32Array, rate: number, o: PauseOptions): [n
 /**
  * Cuts the pauses out of a clip with speech (a jump cut): quiet stretches are
  * removed and the rest of the clip's track moves up to close the gaps. Other
- * tracks (music) keep their timing. One undo step. Returns the number of cuts.
+ * tracks (music) keep their timing. One undo step. Returns the number of cuts;
+ * null when a locked track stopped it (told already).
  */
-export async function removePauses(clipId: string, o: PauseOptions): Promise<number> {
+export async function removePauses(clipId: string, o: PauseOptions): Promise<number | null> {
   const p = st().project;
   const f = findClip(p, clipId);
   const media = mediaMap(p);
   const m = f?.clip.mediaId ? media.get(f.clip.mediaId) : undefined;
   if (!f || !m || !clipHasAudio(f.clip, media)) return 0;
   const { clip } = f;
+  if (cutStoppedByLock(clipId)) return null;
   const fps = p.settings.fps;
   const frame = 1 / fps;
-  // A sound that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+  // A sound that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console.
   const pcm = await api.readPcm(m.path, clip.in, clip.duration * clip.speed).catch((e: unknown) => {
     throw new Error(toolFailText(e, clipLabel(p, clip)));
   });
@@ -112,6 +150,7 @@ export async function removePauses(clipId: string, o: PauseOptions): Promise<num
     })
     .filter(([a, b]) => b - a >= Math.max(0.1, frame * 2));
   if (cuts.length === 0) return 0;
+  if (cutStoppedByLock(clipId)) return null;
   // The linked picture of a talking video loses the same moments.
   const linked = useEditor.getState().linking;
   edit((d) => {
@@ -177,13 +216,15 @@ const STEP = 0.02;
 
 /**
  * Lowers a music clip wherever other clips have speech or sound, using volume
- * keyframes so the result stays editable. Returns the number of dips.
+ * keyframes so the result stays editable. Returns the number of dips; null when
+ * the clip is on a locked track (told already). Nothing but this clip changes.
  */
-export function duckUnderVoice(musicId: string, amountDb: number, sensitivity: number): number {
+export function duckUnderVoice(musicId: string, amountDb: number, sensitivity: number): number | null {
   const p = st().project;
   const media = mediaMap(p);
   const f = findClip(p, musicId);
   if (!f || !clipHasAudio(f.clip, media)) return 0;
+  if (stoppedByLock([musicId])) return null;
   const music = f.clip;
   const steps = Math.ceil(music.duration / STEP);
   const active = new Uint8Array(steps);

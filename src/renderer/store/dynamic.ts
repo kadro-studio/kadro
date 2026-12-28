@@ -265,7 +265,7 @@ export async function makeBoomerang(clipId: string, cycles = 1): Promise<boolean
     toast(t('dyn.boomerangDone'), 'success');
     return true;
   } catch (e) {
-    // The clip named as the timeline shows it, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+    // The clip named as the timeline shows it, why in a few words; ffmpeg's lines to the console.
     toast(toolFailText(e, clipLabel(p, clip)), 'error');
     return false;
   }

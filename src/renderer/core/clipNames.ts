@@ -7,7 +7,7 @@ import type { Clip, Project } from './types';
 /**
  * The name a clip goes by in a tool's toast and in its name once processed: its name as the timeline
  * shows it. A clip without a name goes by its file, a smooth copy by the file it was made from: a
- * copy's own file is named by the cache (or is a work file), not by the user (AC2-tools#4).
+ * copy's own file is named by the cache (or is a work file), not by the user.
  */
 export function clipLabel(p: Project, clip: Clip): string {
   // A project file may hold a clip without a name (or not a text): as an empty one.

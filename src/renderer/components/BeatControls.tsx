@@ -53,7 +53,7 @@ export function beatHint(m: MediaAsset): I18nKey {
 }
 
 /** The beat grid of the music in a clip. */
-export function BeatSection({ clip, m }: { clip: Clip; m: MediaAsset }) {
+export function BeatSection({ clip, m, defaultOpen }: { clip: Clip; m: MediaAsset; defaultOpen?: boolean }) {
   const t = useT();
   const snap = usePrefs((p) => p.snapBeats);
   const grid = m.beats;
@@ -70,7 +70,7 @@ export function BeatSection({ clip, m }: { clip: Clip; m: MediaAsset }) {
   // it: not removed, and a grid or a music file (the search never analyses a video's own sound on its own).
   const past = pastAnalysis(clip, m) && !m.beatsOff && (!!grid || m.kind === 'audio');
   return (
-    <Section id="beat" title={t('sec.beat')}>
+    <Section id="beat" title={t('sec.beat')} defaultOpen={defaultOpen}>
       {grid ? (
         <>
           <span className="beat-info">{t('beat.info', { bpm: grid.bpm, n: grid.times.length })}</span>

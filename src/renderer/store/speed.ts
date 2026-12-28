@@ -195,7 +195,7 @@ export function setSpeedCurve(clipId: string, points: SpeedPoint[] | null, keepL
   let speed = samePace ? clip.speed : clamp(mean, meanLo, hi);
   if (keepLength) {
     // No member may ask for more source than its file has (each in its own seconds; a smooth copy's
-    // usable length: see usableDuration, AC2-speed#1).
+    // usable length: see usableDuration).
     const media = mediaMap(base);
     for (const g of group) {
       const m = g.clip.mediaId ? media.get(g.clip.mediaId) : undefined;

@@ -1,5 +1,5 @@
 import { MediaTip } from './Hints';
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { fxOfKind, useFx } from '../engine/fx/registry';
 import { drawFxFrame, filterThumbnail, fxThumbnail, lookThumbnail, THUMB_SIZE } from '../engine/fx/thumbs';
 import { sampleUrl } from '../engine/samples';
@@ -9,10 +9,10 @@ import { WorkshopPanel } from './WorkshopPanel';
 import { LibraryPanel } from './LibraryPanel';
 import { mediaUrl } from '../../shared/api';
 import { FILTERS, TRANSITIONS } from '../core/effects';
-import { emptySlot } from '../core/project';
+import { clipEnd, emptySlot } from '../core/project';
 import { TEXT_PRESETS } from '../core/textPresets';
 import { formatNumber, formatBytes, formatDuration } from '../core/time';
-import type { MediaAsset } from '../core/types';
+import type { MediaAsset, Project } from '../core/types';
 import { t, useLang, useT, type I18nKey } from '../i18n';
 import { api } from '../api';
 import {
@@ -38,6 +38,8 @@ import { createEditingProxy, importFiles, importViaDialog, relinkMedia, removeEd
 import { failReasonTitle } from '../store/readFail';
 import { openContextMenu, type MenuEntry } from '../ui/ContextMenu';
 import { Icon, type IconName } from '../ui/Icon';
+import { MoreMenu } from '../ui/MoreMenu';
+import { SIMPLE_MORE_TABS } from '../ui/simple';
 import { DND } from './dnd';
 import { deletePreset, renamePreset, usePresets, type Look, type PresetKind } from '../store/presets';
 import { addLutsViaDialog, removeLutFromLibrary, useLuts } from '../store/luts';
@@ -61,11 +63,19 @@ export function LeftPanel() {
   const t = useT();
   const tab = useEditor((s) => s.leftTab);
   const hidden = usePrefs((p) => p.hiddenTabs);
+  const simple = usePrefs((p) => p.simpleMode);
+  const inMore = (id: LeftTab) => simple && SIMPLE_MORE_TABS.includes(id);
   // Media always stays; the rest can be hidden from the rail's context menu.
-  const tabs = TABS.filter((x) => x.id === 'media' || !hidden.includes(x.id));
-  const current = tabs.find((x) => x.id === tab) ?? tabs[0];
+  const tabs = TABS.filter((x) => (x.id === 'media' || !hidden.includes(x.id)) && !inMore(x.id));
+  // In Simple mode the tabs a beginner rarely needs stand in a menu at the rail's bottom. A tab the user hid is not
+  // there either, except while it is open (from a link or the templates window): the rail then shows where one is.
+  const more = TABS.filter((x) => inMore(x.id) && (!hidden.includes(x.id) || x.id === tab));
+  // Looked for among all tabs: a hidden one can be open too, and the title has to name it.
+  const current = TABS.find((x) => x.id === tab) ?? TABS[0];
   const railMenu = (e: React.MouseEvent) => {
     e.preventDefault();
+    // React also passes on a right-click in the menu of "More", which is drawn outside the rail.
+    if (!e.currentTarget.contains(e.target as Node)) return;
     openContextMenu(e.clientX, e.clientY, [
       ...TABS.filter((x) => x.id !== 'media').map((x) => ({
         label: t(x.label),
@@ -83,12 +93,26 @@ export function LeftPanel() {
   return (
     <div className="left-layout">
       <nav className="rail" onContextMenu={railMenu}>
+        {/* No tooltip here and on "More": it would repeat the name under the icon and cover the next tab. */}
         {tabs.map((x) => (
-          <button key={x.id} className={`rail-btn ${tab === x.id ? 'active' : ''}`} onClick={() => setLeftTab(x.id)} title={t(x.label)}>
+          <button key={x.id} className={`rail-btn ${tab === x.id ? 'active' : ''}`} onClick={() => setLeftTab(x.id)}>
             <Icon name={x.icon} size={16} />
             <span className="rail-label">{t(x.label)}</span>
           </button>
         ))}
+        {more.length > 0 && (
+          <MoreMenu
+            items={more.map((x) => ({ label: t(x.label), checked: x.id === tab, onClick: () => setLeftTab(x.id) }))}
+            label={t('simple.more')}
+            title=""
+            className={`rail-btn rail-more ${inMore(tab) ? 'active here' : ''}`}
+            menuClassName="more-menu rail-menu"
+            place="right"
+          >
+            <Icon name="more" size={16} />
+            <span className="rail-label">{t('simple.more')}</span>
+          </MoreMenu>
+        )}
       </nav>
       <div className="left-content">
         <div className="panel-title">{t(current.label)}</div>
@@ -204,6 +228,47 @@ function SlotCard({ m }: { m: MediaAsset }) {
   );
 }
 
+/**
+ * Where the pictures on the timeline end: the end of the last video or photo, and its track (the lowest one when several
+ * end on the same frame; none when it is locked). Titles, shapes, colours and sound do not count. A clip that came another
+ * way (dragged in, trimmed, from an older project) may end inside a frame; its end is rounded up to a whole one: a clip
+ * placed a moment earlier would overlap it and go to another track. Exported for checks.
+ */
+export function picturesEnd(p: Project): { time: number; trackId?: string } {
+  const { fps } = p.settings;
+  let frame = 0;
+  let trackId: string | undefined;
+  for (const track of p.tracks) {
+    if (track.kind !== 'video') continue;
+    for (const c of track.clips) {
+      if (c.type !== 'video' && c.type !== 'image') continue;
+      const end = Math.ceil(clipEnd(c) * fps - 1e-6);
+      if (end <= frame) continue;
+      frame = end;
+      trackId = track.locked ? undefined : track.id;
+    }
+  }
+  return { time: frame / fps, trackId };
+}
+
+/**
+ * A file added from its card: by a double-click, the + button or the menu. In Simple mode videos and photos line up one
+ * after another, each a whole number of frames long so that no empty part of a frame stays between them (a transition needs
+ * the clips to touch), and the timeline is asked to show the new clip, which may start out of sight. Otherwise, and for
+ * music, the clip keeps the file's length and starts at the playhead.
+ */
+function addFromBin(m: MediaAsset): void {
+  if (!usePrefs.getState().simpleMode) {
+    addMediaClip(m.id);
+    return;
+  }
+  const before = useEditor.getState().selection;
+  addMediaClip(m.id, m.kind === 'audio' ? {} : { ...picturesEnd(useEditor.getState().project), wholeFrames: true });
+  // The new clip is the selected one; its sound, when it has a clip of its own, comes after it.
+  const { selection } = useEditor.getState();
+  if (selection !== before && selection[0]) window.dispatchEvent(new CustomEvent('kadro:revealClip', { detail: selection[0] }));
+}
+
 function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
   const lang = useLang((s) => s.lang);
   const t = useT();
@@ -211,6 +276,8 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
   const icon: IconName = m.kind === 'audio' ? 'music' : m.kind === 'image' ? 'image' : 'film';
   const thumbStyle: CSSProperties = rt?.thumb ? { backgroundImage: `url("${mediaUrl(rt.thumb)}")` } : {};
   const status = rt?.status ?? 'pending';
+  // A message lies over the whole picture then: the card's own icon and badge would show through behind its words.
+  const unusable = status === 'missing' || status === 'error';
 
   const menu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -223,7 +290,7 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
       );
     }
     openContextMenu(e.clientX, e.clientY, [
-      { label: t('media.add'), onClick: () => addMediaClip(m.id), disabled: status === 'missing' },
+      { label: t('media.add'), onClick: () => addFromBin(m), disabled: status === 'missing' },
       ...proxyItems,
       { label: t('media.relink'), onClick: () => void relinkMedia(m.id) },
       { separator: true },
@@ -239,18 +306,20 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
         e.dataTransfer.setData(DND.media, m.id);
         e.dataTransfer.effectAllowed = 'copy';
       }}
-      onDoubleClick={() => status !== 'missing' && addMediaClip(m.id)}
+      onDoubleClick={() => status !== 'missing' && addFromBin(m)}
       onContextMenu={menu}
       title={`${m.name}\n${m.width ? `${m.width}×${m.height} · ` : ''}${formatBytes(m.size, t)}\n${m.original || m.path}`}
     >
       <div className={`media-thumb ${m.kind === 'audio' ? 'audio' : ''}`} style={thumbStyle}>
-        {!rt?.thumb && <Icon name={icon} size={m.kind === 'audio' ? 20 : 28} />}
+        {!rt?.thumb && !unusable && <Icon name={icon} size={m.kind === 'audio' ? 20 : 28} />}
       </div>
-      <div className="media-badge">
-        <Icon name={icon} size={11} />
-        {m.kind !== 'image' && formatDuration(m.duration)}
-        {rt?.proxyPath && !rt.proxyRequired && <span title={t('media.proxyBadge')}>· P</span>}
-      </div>
+      {!unusable && (
+        <div className="media-badge">
+          <Icon name={icon} size={11} />
+          {m.kind !== 'image' && formatDuration(m.duration)}
+          {rt?.proxyPath && !rt.proxyRequired && <span title={t('media.proxyBadge')}>· P</span>}
+        </div>
+      )}
       {rt?.optimizing && (
         <div className="media-optimizing" title={rt.queued ? t('media.queued') : t('media.optimizing', { p: Math.round(rt.progress * 100) })}>
           <div style={{ width: `${rt.progress * 100}%` }} />
@@ -262,8 +331,12 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
           title={t('media.add')}
           onClick={(e) => {
             e.stopPropagation();
-            addMediaClip(m.id);
+            // A double-click is one wish: its second click adds nothing (keys give a count of 0) ...
+            if (e.detail > 1) return;
+            addFromBin(m);
           }}
+          // ... and the card, which a double-click adds too, does not hear of it.
+          onDoubleClick={(e) => e.stopPropagation()}
         >
           <Icon name="plus" size={14} />
         </button>
@@ -312,6 +385,14 @@ function FileCard({ m, used }: { m: MediaAsset; used: boolean }) {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * What a click on a card does. A double-click is one wish: its second click adds nothing (keys give a count of 0), as on
+ * the + of a media card.
+ */
+const once = (add: () => void) => (e: React.MouseEvent) => {
+  if (e.detail <= 1) add();
+};
+
 function textPreviewStyle(style: (typeof TEXT_PRESETS)[number]['style']): CSSProperties {
   const scale = 0.16;
   return {
@@ -340,6 +421,37 @@ function textPreviewStyle(style: (typeof TEXT_PRESETS)[number]['style']): CSSPro
   };
 }
 
+/** The room between a sample and the edges of its card, both sides together. */
+const SAMPLE_EDGES = 8;
+
+/**
+ * The sample on a text card. One wider than the card (large letters, a long word) is drawn smaller, so that it is read
+ * whole; measured again when its font arrives and when the panel gets another width.
+ */
+function TextSample({ style, children }: { style: CSSProperties; children: ReactNode }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const card = el?.parentElement;
+    if (!el || !card) return;
+    // offsetWidth is the width before the scaling, so the result does not feed back into it.
+    const fit = () => {
+      const k = (card.clientWidth - SAMPLE_EDGES) / el.offsetWidth;
+      el.style.scale = k > 0 && k < 1 ? String(k) : '';
+    };
+    const watch = new ResizeObserver(fit);
+    watch.observe(el);
+    watch.observe(card);
+    fit();
+    return () => watch.disconnect();
+  }, []);
+  return (
+    <span ref={ref} style={style}>
+      {children}
+    </span>
+  );
+}
+
 /** Right-click menu of a user preset card. */
 function presetMenu(e: React.MouseEvent, kind: PresetKind, id: string): void {
   e.preventDefault();
@@ -365,14 +477,14 @@ function MyTextStyles() {
               className="preset-card"
               draggable
               onDragStart={(e) => e.dataTransfer.setData(DND.text, `my:${p.id}`)}
-              onClick={() => addTextFromPreset(p.id)}
+              onClick={once(() => addTextFromPreset(p.id))}
               onContextMenu={(e) => presetMenu(e, 'text', p.id)}
               title={t('presets.styleCardHint')}
             >
-              <div className="preset-visual photo-dim" style={{ backgroundImage: `url(${sampleUrl('spa')})` }}>
-                <span style={textPreviewStyle({ ...p.style, content: p.style.content, fontSize: p.style.fontSize * k, strokeWidth: p.style.strokeWidth * k, shadowBlur: p.style.shadowBlur * k, letterSpacing: p.style.letterSpacing * k })}>
+              <div className="preset-visual photo-dim text-visual" style={{ backgroundImage: `url(${sampleUrl('spa')})` }}>
+                <TextSample style={textPreviewStyle({ ...p.style, content: p.style.content, fontSize: p.style.fontSize * k, strokeWidth: p.style.strokeWidth * k, shadowBlur: p.style.shadowBlur * k, letterSpacing: p.style.letterSpacing * k })}>
                   {p.style.content.split('\n')[0].slice(0, 24) || p.name}
-                </span>
+                </TextSample>
               </div>
               <div className="preset-label">{p.name}</div>
             </button>
@@ -397,10 +509,10 @@ function TextPanel() {
             className="preset-card"
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.text, p.id)}
-            onClick={() => addTextClip(p.id)}
+            onClick={once(() => addTextClip(p.id))}
           >
-            <div className="preset-visual photo-dim" style={{ backgroundImage: `url(${sampleUrl('spa')})` }}>
-              <span style={textPreviewStyle(p.style)}>{t(p.sampleKey)}</span>
+            <div className="preset-visual photo-dim text-visual" style={{ backgroundImage: `url(${sampleUrl('spa')})` }}>
+              <TextSample style={textPreviewStyle(p.style)}>{t(p.sampleKey)}</TextSample>
             </div>
             <div className="preset-label">{t(p.nameKey)}</div>
           </button>
@@ -506,7 +618,7 @@ export function FxCard({ def, active, onClick }: { def: FxDef; active?: boolean;
           ? e.dataTransfer.setData(DND.element, JSON.stringify({ kind: 'overlay', id: def.id }))
           : e.dataTransfer.setData(def.kind === 'effect' ? DND.effect : DND.transition, def.id)
       }
-      onClick={onClick}
+      onClick={once(onClick)}
       title={[fxDescription(def, lang), def.author && `© ${def.author}`, error].filter(Boolean).join('\n')}
     >
       <div className="preset-visual">
@@ -564,7 +676,7 @@ function TransitionsPanel() {
             className={`preset-card ${selectedType === type ? 'active' : ''}`}
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.transition, type)}
-            onClick={() => apply(type)}
+            onClick={once(() => apply(type))}
           >
             <div className="preset-visual">
               <div className="transition-visual" style={{ overflow: 'hidden', borderRadius: 3 }}>
@@ -642,7 +754,7 @@ function MyLuts({ selection }: { selection: string[] }) {
             <button
               key={l.path}
               className="preset-card"
-              onClick={() => void applyLutToClips(selection, l)}
+              onClick={once(() => void applyLutToClips(selection, l))}
               onContextMenu={(e) => {
                 e.preventDefault();
                 openContextMenu(e.clientX, e.clientY, [{ label: t('common.delete'), onClick: () => void removeLutFromLibrary(l) }]);
@@ -676,7 +788,7 @@ function MyLooks({ selection }: { selection: string[] }) {
             className="preset-card"
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.filter, `my:${p.id}`)}
-            onClick={() => void applyLookPreset(selection, p.id)}
+            onClick={once(() => void applyLookPreset(selection, p.id))}
             onContextMenu={(e) => presetMenu(e, 'looks', p.id)}
             title={t('presets.cardHint')}
           >
@@ -713,7 +825,7 @@ function FiltersPanel() {
             className={`preset-card ${selectedFilter === f.id ? 'active' : ''}`}
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.filter, f.id)}
-            onClick={() => applyFilter(selection, f.id)}
+            onClick={once(() => applyFilter(selection, f.id))}
           >
             <div className="preset-visual">
               <FilterThumb id={f.id} />
@@ -794,7 +906,7 @@ function ElementsPanel() {
             className="sticker"
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.element, JSON.stringify({ kind: 'sticker', emoji }))}
-            onClick={() => addSticker(emoji)}
+            onClick={once(() => addSticker(emoji))}
           >
             {emoji}
           </button>
@@ -805,7 +917,7 @@ function ElementsPanel() {
         className="preset-card adjustment-card"
         draggable
         onDragStart={(e) => e.dataTransfer.setData(DND.element, JSON.stringify({ kind: 'adjustment' }))}
-        onClick={() => addAdjustmentClip()}
+        onClick={once(() => addAdjustmentClip())}
       >
         <div className="preset-label">
           <Icon name="layers" size={16} /> {t('elements.adjustmentHint')}
@@ -819,7 +931,7 @@ function ElementsPanel() {
             className="preset-card"
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.element, JSON.stringify({ kind: 'shape', shape: kind }))}
-            onClick={() => addShapeClip(kind)}
+            onClick={once(() => addShapeClip(kind))}
           >
             <div className="preset-visual photo-dim shape-visual" style={{ backgroundImage: `url(${sampleUrl('mountain')})` }}>
               <ShapeIcon kind={kind} />
@@ -837,7 +949,7 @@ function ElementsPanel() {
             className="preset-card"
             draggable
             onDragStart={(e) => e.dataTransfer.setData(DND.color, c)}
-            onClick={() => addColorClip(c)}
+            onClick={once(() => addColorClip(c))}
           >
             <div className="preset-visual" style={{ background: c }} />
             <div className="preset-label">

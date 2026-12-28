@@ -1,5 +1,7 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { hideTip, KeyframeHint } from './Hints';
 import type { Draft } from 'immer';
+import { curvesActive, hslActive } from '../core/curves';
 import { ANIMATIONS, FILTERS, LOOPS, TRANSITIONS } from '../core/effects';
 import { fillScale, stretchOf } from '../core/geometry';
 import { isAnimated, keyframeAt, propValue, setPropAt, toggleKeyframe, clearKeyframes } from '../core/keyframes';
@@ -7,14 +9,16 @@ import { defaultAdjust, defaultCrop, defaultTransform, defaultWheels, emptySlot,
 import { clipHasAudio } from '../core/scene';
 import { formatNumber, formatTimecode } from '../core/time';
 import type { Adjust, AnimProp, BlendMode, Clip, FadeCurve, MediaAsset, Project, ShapeKind, ShapeStyle, TextAlign } from '../core/types';
+import { runCommand } from '../commands';
 import { player } from '../engine/player';
 import { useLang, useT, type I18nKey } from '../i18n';
-import { addEffect, applyTransition, deleteSelection, detachAudio, FADE_CURVES, moveEffect, openDialog, removeEffect, restoreAudio, setFade, speedLimitText, speedRecipe } from '../store/actions';
+import { addEffect, applyTransition, detachAudio, FADE_CURVES, moveEffect, openDialog, removeEffect, restoreAudio, setFade, speedLimitText, speedRecipe } from '../store/actions';
 import { oneGroup, partnersOf } from '../core/links';
-import { fxOfKind, useFx } from '../engine/fx/registry';
+import { fxOfKind, getFx, useFx } from '../engine/fx/registry';
 import { fxName, usesBeat } from '../engine/fx/types';
 import { edit, previewEdit, select, toast, useEditor } from '../store/editor';
 import { setPrefs, usePrefs } from '../store/prefs';
+import { consume, useTextEdit } from '../store/textEdit';
 import { api } from '../api';
 import { AUDIO_FX } from '../../shared/api';
 import { loadLut } from '../engine/lut';
@@ -39,6 +43,8 @@ import {
   ToggleField,
   type KeyframeControl,
 } from '../ui/controls';
+import { Icon } from '../ui/Icon';
+import { SIMPLE_CLOSED_SECTIONS } from '../ui/simple';
 
 const TYPE_COLOR: Record<Clip['type'], string> = {
   video: 'var(--clip-video)',
@@ -92,7 +98,7 @@ export function Inspector() {
             <LayoutPicker />
           </Section>
           <div className="inspector-empty">
-            <button className="btn danger" onClick={() => deleteSelection(false)}>
+            <button className="btn danger" onClick={() => runCommand('delete')}>
               {t('menu.delete')}
             </button>
           </div>
@@ -103,14 +109,8 @@ export function Inspector() {
   const found = findClip(project, selection[0]);
   if (!found) return <ProjectInfo project={project} />;
   const { clip } = found;
-  const media = mediaMap(project);
-  const m = clip.mediaId ? media.get(clip.mediaId) : undefined;
-  const set = clipSetter(clip.id);
   // The other pieces of a speed ramp: colour, effects, position and sound settings go to all of them.
   const pieces = useEditor.getState().linking && clip.link ? found.track.clips.filter((c) => c.link === clip.link && c.type === clip.type && c.id !== clip.id).map((c) => c.id) : [];
-  const setAll = pieces.length ? clipSetter(clip.id, pieces) : set;
-  const visual = clip.type !== 'audio';
-  const local = playhead - clip.start;
 
   return (
     <>
@@ -121,56 +121,204 @@ export function Inspector() {
         </span>
       </div>
       <div className="inspector-body" key={clip.id}>
-        {pieces.length > 0 && (
+        {found.track.locked && (
+          <p className="panel-hint" style={{ margin: 0, padding: '10px 14px' }}>
+            {t('dyn.clipLocked')}
+          </p>
+        )}
+        {/* On a locked track the settings can be read, not changed: `inert` keeps the pointer and the keyboard out of all of
+            them. The panel around them still scrolls. The box is always there, so that locking builds no section anew. */}
+        <div style={{ display: 'contents' }} inert={found.track.locked}>
+          {/* A switch of the mode builds the sections anew, so that each takes that mode's starting state at once. */}
+          <ClipSections key={pro ? 'full' : 'simple'} clip={clip} project={project} pieces={pieces} local={playhead - clip.start} pro={pro} />
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** The sections of this clip that Simple mode keeps under "More" (in full mode the equaliser is a part of Audio). */
+function sectionsUnderMore(clip: Clip, sound: boolean): ReadonlySet<string> {
+  const visual = clip.type !== 'audio';
+  const graded = visual && clip.type !== 'shape';
+  const has: Record<string, boolean> = {
+    eq: sound,
+    wheels: graded,
+    curves: graded,
+    hsl: graded,
+    chroma: clip.type === 'video' || clip.type === 'image',
+    mask: visual && clip.type !== 'color',
+    blend: visual,
+  };
+  return new Set(Object.keys(has).filter((id) => has[id]));
+}
+
+/**
+ * Of the sections that start closed in Simple mode, those whose settings change this clip. The dynamic tools and the
+ * beat are not among them: the first holds only buttons, and the beat is found in the music by itself.
+ */
+function sectionsInUse(clip: Clip): ReadonlySet<string> {
+  const { adjust, wheels, audioFx: fx } = clip;
+  const plain = defaultAdjust();
+  const use: Record<string, boolean> = {
+    effects: clip.effects.length > 0,
+    color: !!clip.lut || ADJUST_FIELDS.some((f) => adjust[f.key] !== plain[f.key]),
+    filter: clip.filter.id !== 'none',
+    crop: Object.values(clip.crop).some((v) => v !== 0),
+    animation: clip.animIn.type !== 'none' || clip.animOut.type !== 'none' || (clip.animLoop?.type ?? 'none') !== 'none',
+    transition: clip.transition.type !== 'none',
+    eq: fx.low !== 0 || fx.mid !== 0 || fx.high !== 0 || fx.compressor,
+    wheels: [wheels.lift, wheels.gamma, wheels.gain].some((w) => w.x !== 0 || w.y !== 0 || w.l !== 0),
+    curves: curvesActive(clip.curves),
+    hsl: hslActive(clip.hsl),
+    chroma: clip.chroma.enabled,
+    mask: clip.mask.shape !== 'none',
+    // An animated element comes with the blending that suits it (addOverlayClip): only another one was chosen by the user.
+    blend: clip.blend !== ((clip.overlay && getFx(clip.overlay.id)?.blend) ?? 'normal'),
+  };
+  return new Set(Object.keys(use).filter((id) => use[id]));
+}
+
+/** Every section of one clip. Mounted anew for another clip and for another mode. */
+function ClipSections({ clip, project, pieces, local, pro }: { clip: Clip; project: Project; pieces: string[]; local: number; pro: boolean }) {
+  const t = useT();
+  const media = mediaMap(project);
+  const m = clip.mediaId ? media.get(clip.mediaId) : undefined;
+  const sound = clipHasAudio(clip, media);
+  const under = sectionsUnderMore(clip, sound);
+  const inUse = sectionsInUse(clip);
+  // "More" starts open when the clip uses something under it. Nothing remembers whether it is open.
+  const [more, setMore] = useState(() => !pro && [...under].some((id) => inUse.has(id)));
+  // Opened by the user's own click: only then it brings the keyframe buttons and scrolls to what it added.
+  const [asked, setAsked] = useState(false);
+  // Section reads this once, when it is mounted: it must not fold or unfold under the pointer while its settings change.
+  const starts = (id: string) => pro || inUse.has(id) || !(SIMPLE_CLOSED_SECTIONS.has(id) || under.has(id));
+  // In Simple mode a section opens by itself when something puts a setting of it to use while the clip is shown: one
+  // more effect, a filter, a transition, a LUT, a saved look. `opens` counts these times per section (Section, forceOpen).
+  // Crop and Animation are not opened so: they are set in the inspector itself.
+  const effects = clip.effects.length;
+  const [seen, setSeen] = useState({ inUse, effects, opens: {} as Record<string, number> });
+  const came = [...inUse].filter((id) => !seen.inUse.has(id) || (id === 'effects' && effects > seen.effects));
+  if (came.length > 0 || inUse.size !== seen.inUse.size || effects !== seen.effects) {
+    setSeen({ inUse, effects, opens: { ...seen.opens, ...Object.fromEntries(came.map((id) => [id, (seen.opens[id] ?? 0) + 1])) } });
+    if (!pro && came.some((id) => under.has(id))) setMore(true);
+  }
+  const force = (id: string) => (pro ? 0 : (seen.opens[id] ?? 0));
+  const toggleMore = () => {
+    setMore(!more);
+    setAsked(!more);
+    // The sections under it are mounted anew: one that the user closed must not be opened again by an old count.
+    setSeen({ ...seen, opens: {} });
+  };
+  const set = clipSetter(clip.id);
+  const setAll = pieces.length ? clipSetter(clip.id, pieces) : set;
+  const visual = clip.type !== 'audio';
+  const picture = clip.type === 'video' || clip.type === 'image';
+  // Simple mode has no keyframe buttons until the user opens "More".
+  const keys = pro || asked;
+  // These stand among the other sections in full mode and under "More" in Simple mode.
+  const wheels = under.has('wheels') && <WheelsSection clip={clip} set={setAll} defaultOpen={starts('wheels')} forceOpen={force('wheels')} />;
+  const curves = under.has('curves') && <CurvesSection clip={clip} set={setAll} defaultOpen={starts('curves')} forceOpen={force('curves')} />;
+  const hsl = under.has('hsl') && <HslSection clip={clip} set={setAll} defaultOpen={starts('hsl')} forceOpen={force('hsl')} />;
+  const chroma = under.has('chroma') && <ChromaSection clip={clip} set={setAll} defaultOpen={starts('chroma')} forceOpen={force('chroma')} />;
+  const mask = under.has('mask') && <MaskSection clip={clip} set={setAll} defaultOpen={starts('mask')} forceOpen={force('mask')} />;
+  const blend = under.has('blend') && <BlendSection clip={clip} set={setAll} defaultOpen={starts('blend')} forceOpen={force('blend')} />;
+
+  return (
+    <>
+      {pieces.length > 0 && (
+        <span className="panel-hint" style={{ margin: 0 }}>
+          {t('dyn.pieceHint', { n: pieces.length + 1 })}
+        </span>
+      )}
+      <ClipSection clip={clip} set={set} fps={project.settings.fps} />
+      {clip.type === 'text' && <TextSection clip={clip} set={set} />}
+      {clip.type === 'color' && (
+        <Section id="fill" title={t('sec.fill')}>
+          <ColorField label={t('p.color')} value={clip.color} onChange={(v, f) => set((c) => void (c.color = v), f)} />
+        </Section>
+      )}
+      {clip.type === 'shape' && clip.shape && <ShapeSection clip={clip} set={set} />}
+      {clip.type === 'overlay' && clip.overlay && <OverlaySection clip={clip} set={set} />}
+      {visual && clip.type !== 'adjustment' && <TransformSection clip={clip} m={m} local={local} project={project} set={setAll} keys={keys} />}
+      {clip.type === 'adjustment' && (
+        <Section id="adjustment" title={t('elements.adjustment')}>
           <span className="panel-hint" style={{ margin: 0 }}>
-            {t('dyn.pieceHint', { n: pieces.length + 1 })}
+            {t('elements.adjustmentHint')}
           </span>
-        )}
-        <ClipSection clip={clip} set={set} fps={project.settings.fps} />
-        {clip.type === 'text' && <TextSection clip={clip} set={set} />}
-        {clip.type === 'color' && (
-          <Section id="fill" title={t('sec.fill')}>
-            <ColorField label={t('p.color')} value={clip.color} onChange={(v, f) => set((c) => void (c.color = v), f)} />
-          </Section>
-        )}
-        {clip.type === 'shape' && clip.shape && <ShapeSection clip={clip} set={set} />}
-        {clip.type === 'overlay' && clip.overlay && <OverlaySection clip={clip} set={set} />}
-        {visual && clip.type !== 'adjustment' && <TransformSection clip={clip} m={m} local={local} project={project} set={setAll} />}
-        {clip.type === 'adjustment' && (
-          <Section id="adjustment" title={t('elements.adjustment')}>
-            <span className="panel-hint" style={{ margin: 0 }}>
-              {t('elements.adjustmentHint')}
-            </span>
-            <SliderField label={t('p.opacity')} value={Math.round(propValue(clip, 'opacity', local) * 100)} min={0} max={100} unit="%" defaultValue={100}
-              onChange={(v, f) => set((c) => setPropAt(c, 'opacity', local, v / 100, 0.5 / project.settings.fps), f)}
-              keyframe={kfControl(clip, 'opacity', local, project.settings.fps)} />
-            <MotionBlurField clip={clip} set={set} />
-          </Section>
-        )}
-        <FadeSection clip={clip} />
-        {visual && <AnimationSection clip={clip} set={set} />}
-        {visual && <TransitionSection clip={clip} set={set} />}
-        {visual && <DynamicSection clip={clip} />}
-        {(clip.type === 'video' || clip.type === 'audio') && <SpeedSection clip={clip} m={m} />}
-        {clipHasAudio(clip, media) && <AudioSection clip={clip} set={setAll} local={local} fps={project.settings.fps} />}
-        {clipHasAudio(clip, media) && m && !emptySlot(m) && <BeatSection clip={clip} m={m} />}
-        {clip.type === 'video' && clip.detached && <LinkedSoundSection clip={clip} project={project} />}
-        {visual && clip.type !== 'color' && <EffectsSection clip={clip} set={setAll} />}
-        {pro && visual && clip.type !== 'shape' && <WheelsSection clip={clip} set={setAll} />}
-        {pro && visual && clip.type !== 'shape' && <CurvesSection clip={clip} set={setAll} />}
-        {pro && visual && clip.type !== 'shape' && <HslSection clip={clip} set={setAll} />}
-        {visual && <ColorSection clip={clip} set={setAll} />}
-        {visual && <FilterSection clip={clip} set={setAll} />}
-        {pro && (clip.type === 'video' || clip.type === 'image') && <ChromaSection clip={clip} set={setAll} />}
-        {(clip.type === 'video' || clip.type === 'image') && <CropSection clip={clip} set={setAll} />}
-        {pro && visual && clip.type !== 'color' && <MaskSection clip={clip} set={setAll} />}
-        {pro && visual && <BlendSection clip={clip} set={setAll} />}
-        {!pro && (
-          <button className="link-btn simple-more" onClick={() => setPrefs({ simpleMode: false })}>
+          <SliderField label={t('p.opacity')} value={Math.round(propValue(clip, 'opacity', local) * 100)} min={0} max={100} unit="%" defaultValue={100}
+            onChange={(v, f) => set((c) => setPropAt(c, 'opacity', local, v / 100, 0.5 / project.settings.fps), f)}
+            keyframe={kfControl(clip, 'opacity', local, project.settings.fps, keys)} />
+          <MotionBlurField clip={clip} set={set} />
+        </Section>
+      )}
+      <FadeSection clip={clip} />
+      {visual && <AnimationSection clip={clip} set={set} defaultOpen={starts('animation')} />}
+      {visual && <TransitionSection clip={clip} set={set} defaultOpen={starts('transition')} forceOpen={force('transition')} />}
+      {visual && <DynamicSection clip={clip} defaultOpen={starts('dynamic')} />}
+      {(clip.type === 'video' || clip.type === 'audio') && <SpeedSection clip={clip} m={m} />}
+      {sound && <AudioSection clip={clip} set={setAll} local={local} fps={project.settings.fps} pro={pro} keys={keys} />}
+      {sound && m && !emptySlot(m) && <BeatSection clip={clip} m={m} defaultOpen={starts('beat')} />}
+      {clip.type === 'video' && clip.detached && <LinkedSoundSection clip={clip} project={project} />}
+      {visual && clip.type !== 'color' && <EffectsSection clip={clip} set={setAll} defaultOpen={starts('effects')} forceOpen={force('effects')} />}
+      {pro && wheels}
+      {pro && curves}
+      {pro && hsl}
+      {visual && <ColorSection clip={clip} set={setAll} defaultOpen={starts('color')} forceOpen={force('color')} />}
+      {visual && <FilterSection clip={clip} set={setAll} defaultOpen={starts('filter')} forceOpen={force('filter')} />}
+      {pro && chroma}
+      {picture && <CropSection clip={clip} set={setAll} defaultOpen={starts('crop')} />}
+      {pro && mask}
+      {pro && blend}
+      {!pro && under.size > 0 && (
+        <SimpleMore clip={clip} open={more} asked={asked} onToggle={toggleMore}>
+          {sound && (
+            <Section id="eq" title={t('sec.eq')} defaultOpen={starts('eq')} forceOpen={force('eq')}>
+              <EqControls clip={clip} set={setAll} />
+            </Section>
+          )}
+          {wheels}
+          {curves}
+          {hsl}
+          {chroma}
+          {mask}
+          {blend}
+        </SimpleMore>
+      )}
+    </>
+  );
+}
+
+/**
+ * Simple mode's last line: it names the sections that are left out and shows them for this clip, without leaving the mode.
+ * `asked`: it is open because the user clicked it.
+ */
+function SimpleMore({ clip, open, asked, onToggle, children }: { clip: Clip; open: boolean; asked: boolean; onToggle: () => void; children: ReactNode }) {
+  const t = useT();
+  const line = useRef<HTMLButtonElement>(null);
+  const last = useRef<HTMLButtonElement>(null);
+  // The line is the last one of a long panel, so what a click adds would stay below its edge. The line itself stays in
+  // view, with as much under it as fits. Selecting a clip whose sections are open already scrolls nothing.
+  useEffect(() => {
+    if (!asked) return;
+    last.current?.scrollIntoView({ block: 'nearest' });
+    line.current?.scrollIntoView({ block: 'nearest' });
+  }, [asked]);
+  const list = t(clip.type === 'audio' ? 'simple.moreAudio' : clip.type === 'shape' ? 'simple.moreShape' : 'simple.moreVideo');
+  return (
+    <>
+      <button ref={line} className="insp-more" aria-expanded={open} onClick={onToggle}>
+        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+        <span>{t('simple.moreList', { list })}</span>
+      </button>
+      {open && (
+        <>
+          {children}
+          <button ref={last} className="link-btn simple-more" onClick={() => setPrefs({ simpleMode: false })}>
             {t('simple.showAll')}
           </button>
-        )}
-      </div>
+        </>
+      )}
     </>
   );
 }
@@ -259,9 +407,9 @@ function ClipSection({ clip, set, fps }: { clip: Clip; set: Setter; fps: number 
   );
 }
 
-function kfControl(clip: Clip, prop: AnimProp, local: number, fps: number): KeyframeControl | undefined {
-  // Simple mode hides keyframes, unless the property is already animated.
-  if (usePrefs.getState().simpleMode && !isAnimated(clip, prop)) return undefined;
+/** The keyframe buttons of a row. Without `keys` (Simple mode) only a property that is already animated has them. */
+function kfControl(clip: Clip, prop: AnimProp, local: number, fps: number, keys: boolean): KeyframeControl | undefined {
+  if (!keys && !isAnimated(clip, prop)) return undefined;
   const tol = 0.5 / fps;
   const kfs = clip.keyframes[prop] ?? [];
   return {
@@ -285,7 +433,7 @@ function kfControl(clip: Clip, prop: AnimProp, local: number, fps: number): Keyf
   };
 }
 
-function TransformSection({ clip, m, local, project, set }: { clip: Clip; m: MediaAsset | undefined; local: number; project: Project; set: Setter }) {
+function TransformSection({ clip, m, local, project, set, keys }: { clip: Clip; m: MediaAsset | undefined; local: number; project: Project; set: Setter; keys: boolean }) {
   const t = useT();
   const { width: W, height: H, fps } = project.settings;
   const tol = 0.5 / fps;
@@ -327,12 +475,12 @@ function TransformSection({ clip, m, local, project, set }: { clip: Clip; m: Med
         </>
       }
     >
-      <SliderField label={t('p.x')} value={prop('x')} min={-W * 2} max={W * 2} softMax={W} step={1} unit="px" defaultValue={0}
-        onChange={(v, f) => setProp('x', v, f)} keyframe={kfControl(clip, 'x', local, fps)} />
-      <SliderField label={t('p.y')} value={prop('y')} min={-H * 2} max={H * 2} softMax={H} step={1} unit="px" defaultValue={0}
-        onChange={(v, f) => setProp('y', v, f)} keyframe={kfControl(clip, 'y', local, fps)} />
+      <SliderField label={t('p.x')} value={prop('x')} min={-W * 2} max={W * 2} softMin={-W} softMax={W} step={1} unit="px" defaultValue={0}
+        onChange={(v, f) => setProp('x', v, f)} keyframe={kfControl(clip, 'x', local, fps, keys)} />
+      <SliderField label={t('p.y')} value={prop('y')} min={-H * 2} max={H * 2} softMin={-H} softMax={H} step={1} unit="px" defaultValue={0}
+        onChange={(v, f) => setProp('y', v, f)} keyframe={kfControl(clip, 'y', local, fps, keys)} />
       <SliderField label={t('p.scale')} value={Math.round(prop('scale') * 1000) / 10} min={1} max={2000} softMax={400} step={1} unit="%" defaultValue={100}
-        onChange={(v, f) => setProp('scale', v / 100, f)} keyframe={kfControl(clip, 'scale', local, fps)} />
+        onChange={(v, f) => setProp('scale', v / 100, f)} keyframe={kfControl(clip, 'scale', local, fps, keys)} />
       {(clip.type === 'video' || clip.type === 'image') && (
         <>
           <SliderField label={t('p.stretchX')} value={Math.round(clip.transform.stretchX * 1000) / 10} min={5} max={1000} softMax={300} step={1} unit="%" defaultValue={100}
@@ -341,10 +489,10 @@ function TransformSection({ clip, m, local, project, set }: { clip: Clip; m: Med
             onChange={(v, f) => set((c) => void (c.transform.stretchY = v / 100), f)} />
         </>
       )}
-      <SliderField label={t('p.rotation')} value={prop('rotation')} min={-3600} max={3600} softMax={180} step={1} unit="°" defaultValue={0}
-        onChange={(v, f) => setProp('rotation', v, f)} keyframe={kfControl(clip, 'rotation', local, fps)} />
+      <SliderField label={t('p.rotation')} value={prop('rotation')} min={-3600} max={3600} softMin={-180} softMax={180} step={1} unit="°" defaultValue={0}
+        onChange={(v, f) => setProp('rotation', v, f)} keyframe={kfControl(clip, 'rotation', local, fps, keys)} />
       <SliderField label={t('p.opacity')} value={Math.round(prop('opacity') * 100)} min={0} max={100} step={1} unit="%" defaultValue={100}
-        onChange={(v, f) => setProp('opacity', v / 100, f)} keyframe={kfControl(clip, 'opacity', local, fps)} />
+        onChange={(v, f) => setProp('opacity', v / 100, f)} keyframe={kfControl(clip, 'opacity', local, fps, keys)} />
       <KeyframeHint clip={clip} />
       <MotionBlurField clip={clip} set={set} />
       <div className="row">
@@ -417,6 +565,7 @@ function BackgroundFields({ clip, set }: { clip: Clip; set: Setter }) {
     let n = 0;
     edit((d) => {
       for (const tr of d.tracks) {
+        if (tr.locked) continue;
         for (const c of tr.clips) {
           if (c.type !== 'video' && c.type !== 'image') continue;
           c.bgFill = clip.bgFill;
@@ -468,11 +617,13 @@ const ADJUST_FIELDS: { key: keyof Adjust; label: I18nKey; min: number }[] = [
   { key: 'sharpen', label: 'p.sharpen', min: 0 },
 ];
 
-function ColorSection({ clip, set }: { clip: Clip; set: Setter }) {
+function ColorSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   return (
     <Section
       id="color"
+      defaultOpen={defaultOpen}
+      forceOpen={forceOpen}
       title={t('sec.color')}
       actions={<IconButton icon="reset" size={14} className="small" title={t('p.resetAdjust')} onClick={() => set((c) => void (c.adjust = defaultAdjust()), true)} />}
     >
@@ -517,12 +668,14 @@ function ColorSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function WheelsSection({ clip, set }: { clip: Clip; set: Setter }) {
+function WheelsSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const keys = ['lift', 'gamma', 'gain'] as const;
   return (
     <Section
       id="wheels"
+      defaultOpen={defaultOpen}
+      forceOpen={forceOpen}
       title={t('sec.wheels')}
       actions={<IconButton icon="reset" size={14} className="small" title={t('common.reset')} onClick={() => set((c) => void (c.wheels = defaultWheels()), true)} />}
     >
@@ -563,7 +716,7 @@ function ShapeSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function MaskSection({ clip, set }: { clip: Clip; set: Setter }) {
+function MaskSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const m = clip.mask;
   const pct = (v: number) => Math.round(v * 1000) / 10;
@@ -572,7 +725,7 @@ function MaskSection({ clip, set }: { clip: Clip; set: Setter }) {
       onChange={(v, f) => set((c) => void (c.mask[key] = v / 100), f)} />
   );
   return (
-    <Section id="mask" title={t('sec.mask')}>
+    <Section id="mask" defaultOpen={defaultOpen} forceOpen={forceOpen} title={t('sec.mask')}>
       <div className="seg">
         {(['none', 'rect', 'ellipse'] as const).map((s) => (
           <button key={s} className={m.shape === s ? 'active' : ''} onClick={() => set((c) => void (c.mask.shape = s), true)}>
@@ -596,11 +749,13 @@ function MaskSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function FilterSection({ clip, set }: { clip: Clip; set: Setter }) {
+function FilterSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   return (
     <Section
       id="filter"
+      defaultOpen={defaultOpen}
+      forceOpen={forceOpen}
       title={t('sec.filter')}
       actions={<IconButton icon="save" size={14} className="small" title={t('presets.saveLookHint')} onClick={() => void saveLookPreset(clip)} />}
     >
@@ -618,12 +773,12 @@ function FilterSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function ChromaSection({ clip, set }: { clip: Clip; set: Setter }) {
+function ChromaSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const k = clip.chroma;
   const hasEyeDropper = 'EyeDropper' in window;
   return (
-    <Section id="chroma" title={t('sec.chroma')}>
+    <Section id="chroma" defaultOpen={defaultOpen} forceOpen={forceOpen} title={t('sec.chroma')}>
       <ToggleField label={t('p.enable')} value={k.enabled} onChange={(v) => set((c) => void (c.chroma.enabled = v), true)} />
       {k.enabled && (
         <>
@@ -657,7 +812,7 @@ function ChromaSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function CropSection({ clip, set }: { clip: Clip; set: Setter }) {
+function CropSection({ clip, set, defaultOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean }) {
   const t = useT();
   const sides: { key: keyof Clip['crop']; label: I18nKey; other: keyof Clip['crop'] }[] = [
     { key: 'left', label: 'p.left', other: 'right' },
@@ -668,6 +823,7 @@ function CropSection({ clip, set }: { clip: Clip; set: Setter }) {
   return (
     <Section
       id="crop"
+      defaultOpen={defaultOpen}
       title={t('sec.crop')}
       actions={<IconButton icon="reset" size={14} className="small" title={t('p.reset')} onClick={() => set((c) => void (c.crop = defaultCrop()), true)} />}
     >
@@ -688,14 +844,14 @@ function CropSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function BlendSection({ clip, set }: { clip: Clip; set: Setter }) {
+function BlendSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const modes: BlendMode[] = [
     'normal', 'darken', 'multiply', 'colorBurn', 'linearBurn', 'lighten', 'screen', 'colorDodge', 'add',
     'overlay', 'softLight', 'hardLight', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity',
   ];
   return (
-    <Section id="blend" title={t('sec.blend')}>
+    <Section id="blend" defaultOpen={defaultOpen} forceOpen={forceOpen} title={t('sec.blend')}>
       <SelectField
         label={t('p.blendMode')}
         value={clip.blend}
@@ -742,14 +898,14 @@ function FadeSection({ clip }: { clip: Clip }) {
   );
 }
 
-function AnimationSection({ clip, set }: { clip: Clip; set: Setter }) {
+function AnimationSection({ clip, set, defaultOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean }) {
   const t = useT();
   const types = ANIMATIONS.filter((a) => a !== 'typewriter' || clip.type === 'text');
   const options = types.map((a) => ({ value: a as string, label: t(`anim.${a}` as I18nKey) }));
   const maxDur = Math.max(0.1, Math.min(10, clip.duration));
   const loop = clip.animLoop;
   return (
-    <Section id="animation" title={t('sec.animation')}>
+    <Section id="animation" defaultOpen={defaultOpen} title={t('sec.animation')}>
       <SelectField label={t('p.animIn')} value={clip.animIn.type} options={options} onChange={(v) => set((c) => void (c.animIn.type = v), true)} />
       {clip.animIn.type !== 'none' && (
         <SliderField label={t('p.duration')} value={clip.animIn.duration} min={0.1} max={maxDur} step={0.1} unit="s"
@@ -787,7 +943,7 @@ function AnimationSection({ clip, set }: { clip: Clip; set: Setter }) {
 }
 
 /** Shortcuts to the dynamic editing tools for this clip. */
-function DynamicSection({ clip }: { clip: Clip }) {
+function DynamicSection({ clip, defaultOpen }: { clip: Clip; defaultOpen?: boolean }) {
   const t = useT();
   const tools: { id: DynTool; label: I18nKey; video?: boolean }[] = [
     { id: 'ramp', label: 'dyn.ramp', video: true },
@@ -797,7 +953,7 @@ function DynamicSection({ clip }: { clip: Clip }) {
     { id: 'boomerang', label: 'dyn.boomerang', video: true },
   ];
   return (
-    <Section id="dynamic" title={t('dyn.title')}>
+    <Section id="dynamic" defaultOpen={defaultOpen} title={t('dyn.title')}>
       <div className="row wrap">
         {tools
           .filter((x) => !x.video || clip.type === 'video')
@@ -811,7 +967,7 @@ function DynamicSection({ clip }: { clip: Clip }) {
   );
 }
 
-function TransitionSection({ clip, set }: { clip: Clip; set: Setter }) {
+function TransitionSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const lang = useLang((s) => s.lang);
   const defs = useFx((s) => s.defs);
@@ -821,7 +977,7 @@ function TransitionSection({ clip, set }: { clip: Clip; set: Setter }) {
     ...fxOfKind(defs, 'transition').map((d) => ({ value: d.id, label: `${fxName(d, lang)}${d.source !== 'builtin' ? ' (mod)' : ''}` })),
   ];
   return (
-    <Section id="transition" title={t('sec.transition')}>
+    <Section id="transition" defaultOpen={defaultOpen} forceOpen={forceOpen} title={t('sec.transition')}>
       <SelectField label={t('p.type')} value={clip.transition.type} options={options} onChange={(v) => applyTransition(clip.id, v)} />
       {clip.transition.type !== 'none' && (
         <SliderField label={t('p.duration')} value={clip.transition.duration} min={0.1} max={Math.max(0.1, Math.min(5, clip.duration))} step={0.05} unit="s"
@@ -847,7 +1003,7 @@ function TransitionSection({ clip, set }: { clip: Clip; set: Setter }) {
   );
 }
 
-function EffectsSection({ clip, set }: { clip: Clip; set: Setter }) {
+function EffectsSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const lang = useLang((s) => s.lang);
   const defs = useFx((s) => s.defs);
@@ -863,7 +1019,7 @@ function EffectsSection({ clip, set }: { clip: Clip; set: Setter }) {
     </select>
   );
   return (
-    <Section id="effects" title={t('sec.effects')} actions={add}>
+    <Section id="effects" defaultOpen={defaultOpen} forceOpen={forceOpen} title={t('sec.effects')} actions={add}>
       {clip.effects.length === 0 && <span className="panel-hint" style={{ margin: 0 }}>{t('fx.none')}</span>}
       {clip.effects.map((e, i) => {
         const def = defs[e.type];
@@ -962,13 +1118,26 @@ function SpeedSection({ clip, m }: { clip: Clip; m: MediaAsset | undefined }) {
   );
 }
 
-function AudioSection({ clip, set, local, fps }: { clip: Clip; set: Setter; local: number; fps: number }) {
+/** The equaliser's three bands and the compressor. */
+function EqControls({ clip, set }: { clip: Clip; set: Setter }) {
   const t = useT();
-  const tol = 0.5 / fps;
   const band = (key: 'low' | 'mid' | 'high', label: I18nKey) => (
     <SliderField key={key} label={t(label)} value={clip.audioFx[key]} min={-AUDIO_FX.eqMaxDb} max={AUDIO_FX.eqMaxDb} step={0.5} unit="dB" defaultValue={0}
       onChange={(v, f) => set((c) => void (c.audioFx[key] = v), f)} />
   );
+  return (
+    <>
+      {band('low', 'p.eqLow')}
+      {band('mid', 'p.eqMid')}
+      {band('high', 'p.eqHigh')}
+      <ToggleField label={t('p.compressor')} value={clip.audioFx.compressor} onChange={(v) => set((c) => void (c.audioFx.compressor = v), true)} />
+    </>
+  );
+}
+
+function AudioSection({ clip, set, local, fps, pro, keys }: { clip: Clip; set: Setter; local: number; fps: number; pro: boolean; keys: boolean }) {
+  const t = useT();
+  const tol = 0.5 / fps;
   return (
     <Section id="audio" title={t('sec.audio')}>
       <SliderField
@@ -980,16 +1149,9 @@ function AudioSection({ clip, set, local, fps }: { clip: Clip; set: Setter; loca
         unit="%"
         defaultValue={100}
         onChange={(v, f) => set((c) => setPropAt(c, 'volume', local, v / 100, tol), f)}
-        keyframe={kfControl(clip, 'volume', local, fps)}
+        keyframe={kfControl(clip, 'volume', local, fps, keys)}
       />
-      {!usePrefs.getState().simpleMode && (
-        <>
-          {band('low', 'p.eqLow')}
-          {band('mid', 'p.eqMid')}
-          {band('high', 'p.eqHigh')}
-          <ToggleField label={t('p.compressor')} value={clip.audioFx.compressor} onChange={(v) => set((c) => void (c.audioFx.compressor = v), true)} />
-        </>
-      )}
+      {pro && <EqControls clip={clip} set={set} />}
       <ToggleField label={t('p.mute')} value={clip.muted} onChange={(v) => set((c) => void (c.muted = v), true)} />
       <div className="row wrap">
         <button className="btn small" onClick={() => openDialog('denoise')}>
@@ -1049,6 +1211,19 @@ function LinkedSoundSection({ clip, project }: { clip: Clip; project: Project })
 function TextSection({ clip, set }: { clip: Clip; set: Setter }) {
   const t = useT();
   const s = clip.text!;
+  // A double click on the title in the preview asks for its text: the section opens (Section, forceOpen), and the field
+  // takes the focus with everything selected, so that typing replaces the text.
+  const request = useTextEdit((r) => (r.clipId === clip.id ? r.nonce : 0));
+  const content = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    const field = content.current;
+    if (!request || !field) return;
+    field.focus({ preventScroll: true });
+    field.select();
+    // With its label, which stands above it.
+    (field.parentElement ?? field).scrollIntoView({ block: 'nearest' });
+    consume();
+  }, [request]);
   const setText = (recipe: (ts: Draft<NonNullable<Clip['text']>>) => void, final: boolean) =>
     set((c) => {
       if (c.text) recipe(c.text);
@@ -1068,12 +1243,13 @@ function TextSection({ clip, set }: { clip: Clip; set: Setter }) {
     <Section
       id="text"
       title={t('sec.text')}
+      forceOpen={request}
       actions={
         <IconButton icon="save" size={14} className="small" title={t('presets.saveText')}
           onClick={() => void saveTextPreset(clip, useEditor.getState().project.settings)} />
       }
     >
-      <TextField label={t('p.content')} multiline value={s.content} onChange={(v, f) => setText((x) => void (x.content = v), f)} />
+      <TextField label={t('p.content')} multiline inputRef={content} value={s.content} onChange={(v, f) => setText((x) => void (x.content = v), f)} />
       <FontPicker label={t('p.font')} value={s.fontFamily} onChange={(v) => setText((x) => void (x.fontFamily = v), true)} />
       <SliderField label={t('p.size')} value={s.fontSize} min={6} max={1000} softMax={400} unit="px"
         onChange={(v, f) => setText((x) => void (x.fontSize = v), f)} />

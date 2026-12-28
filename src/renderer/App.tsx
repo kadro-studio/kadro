@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { handleKeyDown } from './commands';
 import { Dialogs } from './components/Dialogs';
 import { Inspector } from './components/Inspector';
@@ -22,6 +22,7 @@ import { initUpdates } from './store/updates';
 import { UpdateBanner } from './components/UpdateBanner';
 import { TourOverlay } from './components/Onboarding';
 import { ContextMenuHost } from './ui/ContextMenu';
+import { sideWidth, timelineHeight } from './ui/fitWindow';
 import { CommandPalette } from './components/CommandPalette';
 import { SafeZones } from './components/SafeZones';
 
@@ -45,7 +46,7 @@ function defaultLayout(): Layout {
   return { left: 390, right: 330, timeline: Math.round(window.innerHeight * 0.38) };
 }
 
-function Splitter({ dir, onDrag }: { dir: 'left' | 'right' | 'h'; onDrag: (dx: number, dy: number) => void }) {
+function Splitter({ dir, onStart, onDrag }: { dir: 'left' | 'right' | 'h'; onStart?: () => void; onDrag: (dx: number, dy: number) => void }) {
   const [dragging, setDragging] = useState(false);
   return (
     <div
@@ -53,6 +54,7 @@ function Splitter({ dir, onDrag }: { dir: 'left' | 'right' | 'h'; onDrag: (dx: n
       onPointerDown={(e) => {
         e.preventDefault();
         setDragging(true);
+        onStart?.();
         let x = e.clientX;
         let y = e.clientY;
         const move = (ev: PointerEvent) => {
@@ -72,10 +74,41 @@ function Splitter({ dir, onDrag }: { dir: 'left' | 'right' | 'h'; onDrag: (dx: n
   );
 }
 
+/** The gap of .toasts in styles.css. */
+const TOAST_GAP = 8;
+
 function Toasts() {
   const toasts = useEditor((s) => s.toasts);
+  const room = useRef<HTMLDivElement>(null);
+  // The oldest messages that do not fit into the room are not shown until there is a place for them. `hidden` is not
+  // a prop: every message has to be measured as it would be shown, and React must not put the old value back.
+  const fit = () => {
+    if (!room.current) return;
+    const all = [...room.current.parentElement!.querySelectorAll<HTMLElement>('.toast')].reverse();
+    for (const el of all) el.hidden = false;
+    let free = room.current.getBoundingClientRect().height;
+    let full = false;
+    for (const el of all) {
+      if (!full) {
+        const h = el.getBoundingClientRect().height;
+        full = h > free + 0.5;
+        free -= h + TOAST_GAP;
+      }
+      el.hidden = full;
+    }
+  };
+  useLayoutEffect(fit, [toasts]);
+  // The room changes with the window, the hint strip, the update card and a dialog. Its marker is watched, not the
+  // stack itself: hiding a message can make the stack narrower, and an observer must not cause what it observes. The
+  // marker is as wide as the window, because the messages get narrower with it, and so taller.
+  useEffect(() => {
+    const ro = new ResizeObserver(fit);
+    ro.observe(room.current!);
+    return () => ro.disconnect();
+  }, []);
   return (
     <div className="toasts">
+      <div className="toasts-room" ref={room} />
       {toasts.map((x) => (
         <div key={x.id} className={`toast ${x.kind}`}>
           {x.text}
@@ -221,11 +254,45 @@ export function App() {
     };
   }, []);
 
-  const clampW = (v: number) => Math.max(220, Math.min(620, v));
+  const workspace = useRef<HTMLDivElement>(null);
+  const sides = useRef({ left: layout.left, right: layout.right });
+  const row = useRef(layout.timeline);
+  // In a small window the side panels are drawn narrower and the timeline lower than their kept sizes (.workspace in
+  // styles.css). A drag starts from the sizes in sight, and the kept ones change only when a panel really does.
+  const shown = (area: string, side: 'width' | 'height', kept: number) => {
+    const size = workspace.current?.querySelector(area)?.getBoundingClientRect()[side] ?? kept;
+    return Math.abs(size - kept) < 0.5 ? kept : size;
+  };
+  const startSides = () => {
+    sides.current = { left: shown('.area-left', 'width', layout.left), right: shown('.area-right', 'width', layout.right) };
+  };
+  const dragSide = (side: 'left' | 'right', dx: number) => {
+    const now = sides.current;
+    // Less the 4 px padding at each side.
+    const room = workspace.current!.getBoundingClientRect().width - 8;
+    const width = sideWidth(now[side] + dx, now[side === 'left' ? 'right' : 'left'], room);
+    // At its limit already: at a larger interface scale the measured width differs from the counted one by a hair.
+    if (Math.abs(width - now[side]) < 0.1) return;
+    const next = { ...now, [side]: width };
+    sides.current = next;
+    setLayout((l) => ({ ...l, ...next }));
+  };
+  const startRow = () => {
+    row.current = shown('.area-timeline', 'height', layout.timeline);
+  };
+  const dragRow = (dy: number) => {
+    // Less the 4 px padding under the timeline.
+    const height = timelineHeight(row.current - dy, workspace.current!.getBoundingClientRect().height - 4);
+    // At its limit already: at a larger interface scale the measured height differs from the counted one by a hair.
+    if (Math.abs(height - row.current) < 0.1) return;
+    row.current = height;
+    setLayout((l) => ({ ...l, timeline: height }));
+  };
   return (
     <div className="app" onContextMenu={(e) => e.preventDefault()}>
       <TopBar />
       <div
+        ref={workspace}
         className={mirror ? 'workspace mirrored' : 'workspace'}
         style={
           {
@@ -239,18 +306,15 @@ export function App() {
         <div className="area-left panel">
           <LeftPanel />
         </div>
-        <Splitter dir="left" onDrag={(dx) => setLayout((l) => ({ ...l, left: clampW(l.left + (mirror ? -dx : dx)) }))} />
+        <Splitter dir="left" onStart={startSides} onDrag={(dx) => dragSide('left', mirror ? -dx : dx)} />
         <div className="area-center panel">
           <Preview />
         </div>
-        <Splitter dir="right" onDrag={(dx) => setLayout((l) => ({ ...l, right: clampW(l.right + (mirror ? dx : -dx)) }))} />
+        <Splitter dir="right" onStart={startSides} onDrag={(dx) => dragSide('right', mirror ? dx : -dx)} />
         <div className="area-right panel">
           <Inspector />
         </div>
-        <Splitter
-          dir="h"
-          onDrag={(_dx, dy) => setLayout((l) => ({ ...l, timeline: Math.max(160, Math.min(window.innerHeight - 260, l.timeline - dy)) }))}
-        />
+        <Splitter dir="h" onStart={startRow} onDrag={(_dx, dy) => dragRow(dy)} />
         <div className="area-timeline panel">
           <Timeline />
         </div>
@@ -261,8 +325,10 @@ export function App() {
       <ContextMenuHost />
       <PromptHost />
       <TooltipHost />
-      <Toasts />
+      {/* The card comes before the messages: they stand above it by a CSS anchor (styles.css, .update-banner), and an
+          anchor is found only when it is earlier in the page than what it places. */}
       <UpdateBanner />
+      <Toasts />
       <TourOverlay />
       {fileDrag && <div className="drop-overlay">{t('media.dropHint')}</div>}
     </div>

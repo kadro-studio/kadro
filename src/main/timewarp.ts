@@ -24,7 +24,7 @@ export const SOUND_UNREADABLE = 'KADRO_SOUND_UNREADABLE';
 
 /**
  * What ffmpeg 6.1.1 writes when the file it reads breaks off, although it then ends with exit code 0, as at the normal
- * end of a file. Only exact words seen in such runs (2026-12-24, S14): a decoder's own complaints ("co located POCs
+ * end of a file. Only exact words seen in such runs: a decoder's own complaints ("co located POCs
  * unavailable", "mmco: unref short failure", "Invalid NAL unit size", "Error splitting the input into NAL units") come
  * with files that play well too and must never be added here.
  */

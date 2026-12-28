@@ -21,6 +21,7 @@ import {
   addTextClip,
   addTextFromPreset,
   addTrack,
+  allLocked,
   applyFilter,
   applyLookPreset,
   applyTransition,
@@ -48,7 +49,6 @@ import {
   unlinkClips,
   updateClip,
   zoomBy,
-  zoomToFit,
 } from '../../store/actions';
 import { commitPreview, previewEdit, redo, select, undo, useEditor, type Tool } from '../../store/editor';
 import { startRipple, startRoll, startSlide, startSlip, type DragContext } from './toolDrags';
@@ -59,6 +59,9 @@ import { api } from '../../api';
 import { openContextMenu, type MenuEntry } from '../../ui/ContextMenu';
 import { IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
+import { MoreMenu } from '../../ui/MoreMenu';
+import { SIMPLE_MORE_TOOLBAR, SIMPLE_TOOLS } from '../../ui/simple';
+import { runCommand } from '../../commands';
 import { defaultAdjust, defaultChroma, defaultWheels } from '../../core/project';
 import { ClipView, FadeGlyph, HEADER_W, PlayheadLine, RulerCanvas, RulerPlayhead, TrackHeader, trackHeight, TYPE_ICON } from './parts';
 import { DND } from '../dnd';
@@ -172,6 +175,21 @@ function tip(text: string, command: string): string {
   return i < 0 ? `${text} (${k})` : `${text.slice(0, i)} (${k})${text.slice(i)}`;
 }
 
+/** Free space (px) left of a clip the view scrolls to; the playhead gets the same when the view follows it. */
+const REVEAL_GAP = 60;
+/** A clip's start counts as seen when at least this much (px) of the view is right of it. */
+const REVEAL_MIN = 30;
+
+/** Where the view (`w` px of lanes, scrolled to `scrollLeft`) has to be to show what starts at `x` px: null when it shows it already. */
+export function revealLeft(x: number, scrollLeft: number, w: number): number | null {
+  return x >= scrollLeft && x <= scrollLeft + w - REVEAL_MIN ? null : Math.max(0, x - REVEAL_GAP);
+}
+
+/** The same for a lane from `top` to `bottom` in a view of `h` px: by how much to scroll down (up: below 0). The top wins when the lane is higher than the view. */
+export function revealDown(top: number, bottom: number, h: number): number {
+  return top < 0 ? top : bottom > h ? Math.min(bottom - h, top) : 0;
+}
+
 function kindIndex(p: Project, track: Track): number {
   return tracksOfKind(p, track.kind).findIndex((tr) => tr.id === track.id);
 }
@@ -251,23 +269,53 @@ export function Timeline() {
   const canRedo = useEditor((s) => s.future.length > 0);
   // Tooltips show the current shortcuts.
   usePrefs((p) => p.keymap);
-  // Simple mode keeps the select and razor tools only.
+  // Simple mode keeps the select and razor tools, and puts rarely needed buttons into the menu at the toolbar's end.
   const simple = usePrefs((p) => p.simpleMode);
   // Toolbar buttons the user has hidden (right-click the toolbar).
   const hidden = usePrefs((p) => p.hiddenToolbar);
   const show = (id: string) => !hidden.includes(id);
+  /** Whether a button stands in the toolbar itself. */
+  const bar = (id: string) => show(id) && !(simple && SIMPLE_MORE_TOOLBAR.includes(id));
+  // A trim tool has no button in Simple mode, but its key works: while it is in use its button is there, also one hidden
+  // in full mode, so that it is seen why the mouse behaves differently.
+  const showTool = (id: Tool) => (simple && !SIMPLE_TOOLS.includes(id) ? tool === id : show(`tool:${id}`));
   const toolbarMenu = (e: React.MouseEvent) => {
+    // React also passes on a right-click in the open menu of the ⋯ button, which is drawn outside the toolbar.
+    if (!e.currentTarget.contains(e.target as Node)) return;
     e.preventDefault();
+    // Simple mode leaves out the trim tools: they have no button there to choose. "Show all" then keeps what is hidden of them.
+    const tools = simple ? TOOLS.filter((x) => SIMPLE_TOOLS.includes(x.id)) : TOOLS;
+    const unlisted = simple ? hidden.filter((id) => TOOLS.some((x) => id === `tool:${x.id}` && !SIMPLE_TOOLS.includes(x.id))) : [];
     const toggle = (id: string) => () => setPrefs({ hiddenToolbar: show(id) ? [...hidden, id] : hidden.filter((x) => x !== id) });
     const items: MenuEntry[] = [
-      ...TOOLS.map((x) => ({ label: t(x.label).split(' — ')[0], checked: show(`tool:${x.id}`), onClick: toggle(`tool:${x.id}`) })),
+      ...tools.map((x) => ({ label: t(x.short ?? x.label).split(' — ')[0], checked: show(`tool:${x.id}`), onClick: toggle(`tool:${x.id}`) })),
       { separator: true },
       ...TOOLBAR_ITEMS.map((x) => ({ label: t(x.label), checked: show(x.id), onClick: toggle(x.id) })),
       { separator: true },
-      { label: t('tb.showAll'), onClick: () => setPrefs({ hiddenToolbar: [] }) },
+      { label: t('tb.showAll'), onClick: () => setPrefs({ hiddenToolbar: unlisted }) },
     ];
     openContextMenu(e.clientX, e.clientY, items);
   };
+  /** The ⋯ menu of Simple mode, in groups with a line between them; what the user has hidden is not in it either. */
+  const moreItems = (): MenuEntry[] => {
+    const groups: MenuEntry[][] = [
+      show('marker') ? [{ label: t('tl.marker'), shortcut: sc('marker'), onClick: () => runCommand('marker') }] : [],
+      [
+        ...(show('snap') ? [{ label: t('tl.snap'), shortcut: sc('snapping'), checked: snapping, onClick: () => runCommand('snapping') }] : []),
+        ...(show('link') ? [{ label: t('tl.linking'), shortcut: sc('linking'), checked: linking, onClick: () => runCommand('linking') }] : []),
+      ],
+      show('tracks')
+        ? [
+            { label: t('tl.addVideoTrack'), onClick: () => addTrack('video') },
+            { label: t('tl.addAudioTrack'), onClick: () => addTrack('audio') },
+          ]
+        : [],
+    ];
+    return groups.filter((g) => g.length > 0).flatMap((g, i) => (i > 0 ? [{ separator: true as const }, ...g] : g));
+  };
+  const more = simple ? moreItems() : [];
+  // What is switched off in that menu: the button then has a dot, and its tooltip names it.
+  const moreOff = simple ? [show('snap') && !snapping && t('tl.snap'), show('link') && !linking && t('tl.linking')].filter(Boolean).join(', ') : '';
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState({ w: 800, scrollLeft: 0 });
@@ -309,6 +357,36 @@ export function Timeline() {
     }
   }, [pps]);
 
+  // 'kadro:revealClip' (detail: a clip's id) scrolls to the clip when its start is out of view, sent for a clip added
+  // out of sight. One frame later: the clip has just been put into the project, and its lane has to be drawn first.
+  useEffect(() => {
+    let frame = 0;
+    const reveal = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const el = scrollRef.current;
+        const s = useEditor.getState();
+        const found = findClip(s.project, id);
+        if (!el || !found) return;
+        const left = revealLeft(found.clip.start * s.pxPerSec, el.scrollLeft, el.clientWidth - HEADER_W);
+        if (left !== null) el.scrollLeft = left;
+        const lane = el.querySelector(`.track-lane[data-track-id="${found.track.id}"]`)?.getBoundingClientRect();
+        const ruler = el.querySelector('.tl-ruler-row')?.getBoundingClientRect();
+        if (!lane || !ruler) return;
+        // The ruler stays at the top of the box while the lanes scroll under it.
+        const top = el.getBoundingClientRect().top + ruler.height;
+        const down = revealDown(lane.top - top, lane.bottom - top, el.clientHeight - ruler.height);
+        if (down !== 0) el.scrollTop += down;
+      });
+    };
+    window.addEventListener('kadro:revealClip', reveal);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('kadro:revealClip', reveal);
+    };
+  }, []);
+
   // The mouse wheel scrolls tracks, zooms or moves through time (Preferences → Interface);
   // Ctrl swaps scrolling and zooming.
   useEffect(() => {
@@ -330,6 +408,8 @@ export function Timeline() {
       const x = e.clientX - rect.left - HEADER_W;
       const tAt = (x + el.scrollLeft) / s.pxPerSec;
       const next = clamp(s.pxPerSec * (e.deltaY < 0 ? 1.18 : 1 / 1.18), 2, 1200);
+      // At a limit nothing changes: a place kept for the scrolling now would be used by the next zoom of another kind.
+      if (next === s.pxPerSec) return;
       pendingScroll.current = tAt * next - x;
       useEditor.setState({ pxPerSec: next });
     };
@@ -533,7 +613,8 @@ export function Timeline() {
       startMove(e, ids, clip.id, wasSelected && !additive, group(clip.id));
     } else {
       select(group(clip.id));
-      const together = linked ? edgePartners(s.project, clip, part).map((x) => x.clip.id) : [];
+      // A partner on a locked track is left as it is, as the ripple and roll tools leave it (toolDrags.ts).
+      const together = linked ? edgePartners(s.project, clip, part).filter((x) => !x.track.locked).map((x) => x.clip.id) : [];
       beginDrag({ kind: 'trim', base: s.project, id: clip.id, ids: [clip.id, ...together], side: part, startX: e.clientX });
     }
   };
@@ -552,7 +633,7 @@ export function Timeline() {
     player.seek(run ? run.start : found.clip.start);
   };
 
-  // Fades: drag a top corner of a clip, like in Vegas. Linked partners with the same edge fade too.
+  // Fades: drag a top corner of a clip, like in Vegas. Linked partners with the same edge fade too, not on locked tracks.
   const onFadeDown = (e: React.PointerEvent, clip: Clip, side: 'in' | 'out') => {
     if (e.button !== 0) return;
     e.stopPropagation();
@@ -560,7 +641,8 @@ export function Timeline() {
     const found = findClip(s.project, clip.id);
     if (!found || found.track.locked) return;
     const linked = s.linking && !e.altKey;
-    const ids = [clip.id, ...(linked ? edgePartners(s.project, clip, side === 'in' ? 'l' : 'r').map((x) => x.clip.id) : [])];
+    const partners = linked ? edgePartners(s.project, clip, side === 'in' ? 'l' : 'r').filter((x) => !x.track.locked) : [];
+    const ids = [clip.id, ...partners.map((x) => x.clip.id)];
     if (!s.selection.includes(clip.id)) select(linked ? withPartners(s.project, [clip.id]) : [clip.id]);
     player.pause();
     const base = s.project;
@@ -825,13 +907,19 @@ export function Timeline() {
       items.push({ label: t('fade.remove'), onClick: () => setFade(clip.id, fadeSide, { len: 0 }) }, { separator: true });
     }
     const selection = useEditor.getState().selection;
+    // A right-click selects a clip on a locked track too (it can be copied, its beat found). An entry that would change it
+    // then only says why it cannot: without this it would go on with the linked clip alone, or with another clip at the
+    // playhead. With several clips selected, those on unlocked tracks are changed as before.
+    const several = selection.length > 1 && !(s.linking && oneGroup(s.project, selection));
+    const onSelection = (run: () => void) => () => void (allLocked(several ? selection : [clip.id]) || run());
+    const onClip = (run: () => void) => () => void (allLocked([clip.id]) || run());
     items.push(
       { label: t('ctx.split'), shortcut: sc('split'), onClick: () => splitAt(playheadInside ? s.playhead : at, [clip.id]) },
       { label: t('ctx.copy'), shortcut: sc('copy'), onClick: copySelection },
-      { label: t('ctx.cut'), shortcut: sc('cut'), onClick: cutSelection },
+      { label: t('ctx.cut'), shortcut: sc('cut'), onClick: onSelection(cutSelection) },
       { label: t('ctx.paste'), shortcut: sc('paste'), onClick: () => void pasteFromClipboard(at) },
-      { label: t('ctx.duplicate'), shortcut: sc('duplicate'), onClick: duplicateSelection },
-      { label: `${t('menu.pasteAttrs')}…`, shortcut: sc('pasteAttrs'), onClick: () => openDialog('paste-attrs'), disabled: !s.clipboard },
+      { label: t('ctx.duplicate'), shortcut: sc('duplicate'), onClick: onSelection(duplicateSelection) },
+      { label: `${t('menu.pasteAttrs')}…`, shortcut: sc('pasteAttrs'), onClick: onSelection(() => openDialog('paste-attrs')), disabled: !s.clipboard },
     );
     if (hasAudio) items.push({ label: t('ctx.detachAudio'), shortcut: sc('detachAudio'), onClick: () => detachAudio(clip.id) });
     if (clip.type === 'video' && clip.detached && partnersOf(s.project, clip).length === 0) {
@@ -841,9 +929,9 @@ export function Timeline() {
     if (selection.length > 1 && !oneGroup(s.project, selection)) {
       items.push({ label: t('link.link'), shortcut: sc('linkClips'), onClick: () => linkClips(selection) });
     }
-    if (clip.type !== 'audio') items.push({ label: `⚡ ${t('dyn.title')}…`, onClick: () => openDynamic(clip.type === 'video' ? 'ramp' : 'camera') });
+    if (clip.type !== 'audio') items.push({ label: `${t('dyn.title')}…`, onClick: () => openDynamic(clip.type === 'video' ? 'ramp' : 'camera') });
     if (clip.type === 'video') {
-      items.push({ label: t('tool.freeze'), shortcut: sc('freeze'), onClick: () => void freezeFrame() }, { label: `✨ ${t('ai.heroTitle')}…`, onClick: () => openDialog('ai-hero') });
+      items.push({ label: t('tool.freeze'), shortcut: sc('freeze'), onClick: onClip(() => void freezeFrame()) }, { label: `${t('ai.heroTitle')}…`, onClick: onClip(() => openDialog('ai-hero')) });
     }
     if (clip.type === 'video' || clip.type === 'audio') items.push({ label: t('tool.reverse'), shortcut: sc('reverse'), onClick: () => void reverseClip(clip.id) });
     if (clip.type === 'video') {
@@ -866,15 +954,15 @@ export function Timeline() {
         items.push(sound.beats ? { label: t('beat.remove'), onClick: () => clearBeats(sound.id), disabled: finding } : { label: t('beat.find'), onClick: () => void findBeatsShown(sound.id), disabled: finding });
       }
     }
-    if (clip.type === 'video' || clip.type === 'image') items.push({ label: `✨ ${t('ai.bgTitle')}…`, onClick: () => openDialog('ai-bg') });
-    if (hasAudio || clip.type === 'audio') items.push({ label: `✨ ${t('ai.subsTitle')}…`, onClick: () => openDialog('ai-subs') });
+    if (clip.type === 'video' || clip.type === 'image') items.push({ label: `${t('ai.bgTitle')}…`, onClick: () => openDialog('ai-bg') });
+    if (hasAudio || clip.type === 'audio') items.push({ label: `${t('ai.subsTitle')}…`, onClick: () => openDialog('ai-subs') });
     if (clip.transition.type !== 'none') {
-      items.push({ label: t('ctx.removeTransition'), onClick: () => updateClip(clip.id, (c) => void (c.transition.type = 'none')) });
+      items.push({ label: t('ctx.removeTransition'), onClick: onClip(() => updateClip(clip.id, (c) => void (c.transition.type = 'none'))) });
     }
     if (clip.type !== 'audio') {
       items.push({
         label: t('ctx.resetEffects'),
-        onClick: () =>
+        onClick: onClip(() =>
           updateClip(clip.id, (c) => {
             c.adjust = defaultAdjust();
             c.wheels = defaultWheels();
@@ -885,12 +973,13 @@ export function Timeline() {
             c.chroma = defaultChroma();
             c.effects = [];
           }),
+        ),
       });
     }
     items.push(
       { separator: true },
-      { label: t('ctx.delete'), shortcut: sc('delete'), onClick: () => deleteSelection(false) },
-      { label: t('ctx.rippleDelete'), shortcut: sc('rippleDelete'), onClick: () => deleteSelection(true) },
+      { label: t('ctx.delete'), shortcut: sc('delete'), onClick: onSelection(() => deleteSelection(false)) },
+      { label: t('ctx.rippleDelete'), shortcut: sc('rippleDelete'), onClick: onSelection(() => deleteSelection(true)) },
     );
     openContextMenu(e.clientX, e.clientY, items);
   };
@@ -909,7 +998,7 @@ export function Timeline() {
       {
         label: t('tl.deleteTrack'),
         onClick: () => removeTrack(track.id),
-        disabled: tracksOfKind(s.project, track.kind).length <= 1,
+        disabled: track.locked || tracksOfKind(s.project, track.kind).length <= 1,
       },
     ]);
   };
@@ -1011,26 +1100,26 @@ export function Timeline() {
   const s = useEditor.getState;
   return (
     <div className="timeline">
-      <div className="tl-toolbar" onContextMenu={toolbarMenu} title={t('tb.customizeHint')}>
-        {TOOLS.filter((x) => (!simple || x.id === 'select' || x.id === 'razor') && show(`tool:${x.id}`)).map((x) => (
+      <div className={simple ? 'tl-toolbar is-simple' : 'tl-toolbar'} onContextMenu={toolbarMenu} title={t('tb.customizeHint')}>
+        {TOOLS.filter((x) => showTool(x.id)).map((x) => (
           <IconButton key={x.id} icon={x.icon} title={tip(t(x.label), x.command)} label={x.short && t(x.short)} current={tool === x.id} onClick={() => useEditor.setState({ tool: x.id })} />
         ))}
         <div className="sep" />
         {show('undo') && <IconButton icon="undo" title={withShortcut(t('menu.undo'), 'undo')} disabled={!canUndo} onClick={undo} />}
         {show('undo') && <IconButton icon="redo" title={withShortcut(t('menu.redo'), 'redo')} disabled={!canRedo} onClick={redo} />}
         <div className="sep" />
-        {show('split') && <IconButton icon="scissors" label={t('tl.split')} title={withShortcut(t('tl.split'), 'split')} onClick={() => splitAt(s().playhead)} />}
-        {show('delete') && <IconButton icon="trash" label={t('tl.delete')} title={withShortcut(t('tl.delete'), 'delete')} disabled={selection.length === 0} onClick={() => deleteSelection(false)} />}
-        {show('marker') && <IconButton icon="marker" label={t('tl.short.marker')} title={withShortcut(t('tl.marker'), 'marker')} onClick={() => addMarker()} />}
+        {show('split') && <IconButton icon="scissors" className="keep-label" label={t('tl.split')} title={withShortcut(t('tl.split'), 'split')} onClick={() => splitAt(s().playhead)} />}
+        {show('delete') && <IconButton icon="trash" className="keep-label" label={t('tl.delete')} title={withShortcut(t('tl.delete'), 'delete')} disabled={selection.length === 0} onClick={() => runCommand('delete')} />}
+        {bar('marker') && <IconButton icon="marker" label={t('tl.short.marker')} title={withShortcut(t('tl.marker'), 'marker')} onClick={() => addMarker()} />}
         {show('voice') && <IconButton icon="mic" title={t('vo.title')} onClick={() => openDialog('voiceover')} />}
         {show('montage') && <IconButton icon="wand" title={t('mt.tip')} onClick={() => openDialog('autoMontage')} />}
         {show('dynamic') && <IconButton icon="zap" title={t('dyn.tip')} onClick={() => openDynamic(firstVideoSelected() ? 'ramp' : 'camera')} />}
-        <div className="sep" />
-        {show('snap') && <IconButton icon="magnet" label={t('tl.snap')} title={withShortcut(t('tl.snap'), 'snapping')} active={snapping} onClick={() => useEditor.setState({ snapping: !snapping })} />}
-        {show('link') && <IconButton icon="link" title={withShortcut(t('tl.linkingTip'), 'linking')} active={linking} onClick={() => useEditor.setState({ linking: !linking })} />}
+        {!simple && <div className="sep" />}
+        {bar('snap') && <IconButton icon="magnet" label={t('tl.short.snap')} title={withShortcut(t('tl.snap'), 'snapping')} active={snapping} onClick={() => useEditor.setState({ snapping: !snapping })} />}
+        {bar('link') && <IconButton icon="link" title={withShortcut(t('tl.linkingTip'), 'linking')} active={linking} onClick={() => useEditor.setState({ linking: !linking })} />}
         <div className="spacer" />
-        {show('tracks') && <IconButton icon="film" title={t('tl.addVideoTrack')} onClick={() => addTrack('video')} />}
-        {show('tracks') && <IconButton icon="music" title={t('tl.addAudioTrack')} onClick={() => addTrack('audio')} />}
+        {bar('tracks') && <IconButton icon="film" title={t('tl.addVideoTrack')} onClick={() => addTrack('video')} />}
+        {bar('tracks') && <IconButton icon="music" title={t('tl.addAudioTrack')} onClick={() => addTrack('audio')} />}
         <div className="sep" />
         {show('zoom') && (
           <>
@@ -1047,7 +1136,10 @@ export function Timeline() {
             <IconButton icon="plus" title={withShortcut(t('tl.zoomIn'), 'zoomIn')} onClick={() => zoomBy(1.4)} />
           </>
         )}
-        <IconButton icon="fit" label={t('tl.short.fit')} title={withShortcut(t('tl.fit'), 'zoomFit')} onClick={() => zoomToFit(view.w - HEADER_W)} />
+        <IconButton icon="fit" label={t('tl.short.fit')} title={withShortcut(t('tl.fit'), 'zoomFit')} onClick={() => runCommand('zoomFit')} />
+        {more.length > 0 && (
+          <MoreMenu items={more} label={t('simple.moreTools')} title={moreOff ? t('simple.moreToolsOff', { list: moreOff }) : undefined} mark={!!moreOff} place="below" />
+        )}
       </div>
       <div
         className={`tl-scroll tool-${tool}`}
@@ -1160,14 +1252,15 @@ export function Timeline() {
           {snapLine !== null && <div className="snap-line" style={{ left: HEADER_W + snapLine * pps }} />}
           {marquee && <div className="marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} />}
           <PlayheadLine pps={pps} scrollRef={scrollRef} />
-          {!hasClips && (
-            <div className="tl-empty">
-              <Icon name="import" size={18} />
-              {t('tl.dropHint')}
-            </div>
-          )}
         </div>
       </div>
+      {/* Over the lanes in view and not among them, so it stays in the middle while they scroll. */}
+      {!hasClips && (
+        <div className="tl-empty" style={{ left: HEADER_W }}>
+          <Icon name="import" size={18} />
+          <span>{t('tl.dropHint')}</span>
+        </div>
+      )}
       <TimelineHints />
     </div>
   );

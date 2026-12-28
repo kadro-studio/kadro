@@ -14,8 +14,8 @@ import { Modal } from './Modal';
 
 /**
  * The clip a one-clip tool takes from the selection: the selected clip, or, with linking on, the first
- * one `fits` of one linked group: a click on a video with sound selects the picture with its sound
- * (AC2-tools#3, as Ctrl+R takes it).
+ * one `fits` of one linked group: a click on a video with sound selects the picture with its sound,
+ * and Ctrl+R takes it the same way.
  */
 function selectedOne(p: Project, selection: string[], linking: boolean, fits: (c: Clip) => boolean): Clip | null {
   if (selection.length !== 1 && !(linking && oneGroup(p, selection))) return null;
@@ -29,7 +29,7 @@ function selectedOne(p: Project, selection: string[], linking: boolean, fits: (c
 /**
  * The bar and its label show one value: whole percents rounded down, «100%» only once the stage is done
  * and never while «Cancel» can still stop the work (`stoppable`: then 99% at most), as the enhancement
- * dialog does (AC2-media#2).
+ * dialog does.
  */
 function ProgressView({ p, stoppable = false }: { p: AiProgress | null; stoppable?: boolean }) {
   const t = useT();

@@ -1,11 +1,12 @@
-// Command palette (Ctrl+K, batch B4): a search box over the keyboard commands (commands.ts), plus the installed
-// effects and transitions. Keyboard only works: the field is focused on open and keeps the focus (Tab and a mouse
-// press on the box do not take it away), ↑/↓ move, Enter runs, Esc closes.
+// Command palette (Ctrl+K): a search box over the keyboard commands and the other entries of the title-bar menus
+// (commands.ts), plus the installed effects and transitions. Keyboard only works: the field is focused on open and
+// keeps the focus (Tab and a mouse press on the box do not take it away), ↑/↓ move, Enter runs, Esc closes.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { commandAvailable, commandState, runCommand } from '../commands';
+import { commandAvailable, commandState, menus, runCommand } from '../commands';
 import { addEffect, applyTransitionTo } from '../store/actions';
 import { useEditor } from '../store/editor';
 import { TRANSITIONS } from '../core/effects';
+import { OLD_NAMES } from '../core/oldNames';
 import { findClip } from '../core/project';
 import { searchNorm } from '../core/searchNorm';
 import { fxOfKind, useFx } from '../engine/fx/registry';
@@ -15,6 +16,7 @@ import { t, useLang, type I18nKey } from '../i18n';
 import { COMMANDS, bindingsOf, commandFor, comboFromEvent, comboLabel } from '../keymap';
 import { usePrefs } from '../store/prefs';
 import { closePalette, usePalette } from '../store/palette';
+import { SIMPLE_HIDDEN_COMMANDS } from '../ui/simple';
 
 interface Row {
   key: string;
@@ -40,9 +42,6 @@ export function filterRows<T extends { label: string; search: string; available:
     .map((x) => x.r);
 }
 
-/** The tools the Simple mode's toolbar leaves out (timeline/Timeline.tsx shows Selection and Razor only). */
-const SIMPLE_HIDES = new Set(['toolForward', 'toolRipple', 'toolRoll', 'toolSlip', 'toolSlide']);
-
 /**
  * Whether a key press in the field is the palette's own shortcut, which closes it. A key that types text is not:
  * with the palette on a plain letter key, that letter must still reach the query. Exported for checks.
@@ -59,7 +58,7 @@ export function buildRows(lang: 'uk' | 'ru' | 'en', keymap: Record<string, strin
   const simple = usePrefs.getState().simpleMode;
   for (const c of COMMANDS) {
     if (c.id === 'escape' || c.id === 'palette') continue;
-    if (simple && SIMPLE_HIDES.has(c.id)) continue;
+    if (simple && SIMPLE_HIDDEN_COMMANDS.has(c.id)) continue;
     const label = t(c.label);
     const shortcut = bindingsOf(c.id, keymap).map(comboLabel).join(' / ');
     rows.push({
@@ -67,15 +66,29 @@ export function buildRows(lang: 'uk' | 'ru' | 'en', keymap: Record<string, strin
       label,
       tag: commandState(c.id),
       shortcut,
-      search: searchNorm(`${label} ${en[c.label]} ${shortcut}`),
+      search: searchNorm(`${label} ${en[c.label]} ${shortcut} ${OLD_NAMES[c.id] ?? ''}`),
       available: commandAvailable(c.id),
       run: () => runCommand(c.id),
+    });
+  }
+  // What the menus offer beside the keyboard commands, dimmed when it is grey there.
+  for (const item of menus().flatMap((m) => m.items())) {
+    if (item.separator || !item.palette) continue;
+    const { id, label, names } = item.palette;
+    rows.push({
+      key: `menu:${id}`,
+      label,
+      tag: item.checked === undefined ? '' : t(item.checked ? 'zones.stateOn' : 'zones.stateOff'),
+      shortcut: item.shortcut ?? '',
+      search: searchNorm(`${label} ${names} ${item.shortcut ?? ''}`),
+      available: !item.disabled,
+      run: item.onClick,
     });
   }
   const st = useEditor.getState();
   const defs = useFx.getState().defs;
   // An effect goes to every selected clip that can take one; addEffect skips sound clips, colour clips and locked
-  // tracks, and with none left only asks to select a clip, so the rows are dimmed then.
+  // tracks, and with none left only shows a message, so the rows are dimmed then.
   const canEffect = st.selection.some((id) => {
     const f = findClip(st.project, id);
     return !!f && f.clip.type !== 'audio' && f.clip.type !== 'color' && !f.track.locked;
@@ -94,7 +107,7 @@ export function buildRows(lang: 'uk' | 'ru' | 'en', keymap: Record<string, strin
     });
   }
   // A transition goes to every selected clip that can take one, as in the Transitions panel; applyTransitionTo
-  // skips sound clips and locked tracks without a word, so the rows are dimmed when no selected clip can.
+  // skips sound clips and locked tracks, so the rows are dimmed when no selected clip can.
   const canTransition = st.selection.some((id) => {
     const f = findClip(st.project, id);
     return !!f && f.clip.type !== 'audio' && !f.track.locked;

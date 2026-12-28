@@ -141,6 +141,7 @@ const api: VrApi = {
   },
   closeNow: () => ipcRenderer.send('app:closeNow'),
   showItemInFolder: (p) => ipcRenderer.send('app:showItem', p),
+  playExport: (p) => ipcRenderer.invoke('export:play', p),
   appInfo: () => ipcRenderer.invoke('app:info'),
   systemLanguages: () => ipcRenderer.invoke('app:languages'),
   storageInfo: () => ipcRenderer.invoke('app:storage'),

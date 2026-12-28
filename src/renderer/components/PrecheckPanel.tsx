@@ -1,4 +1,4 @@
-// The pre-export check in the export dialog (batch B, B1b; design-b1b.md): a button, then the findings or one line
+// The pre-export check in the export dialog: a button, then the findings or one line
 // saying it found no problems. Advice only: it never blocks or changes the export.
 import { useEffect, useRef, useState } from 'react';
 import type { Finding, Side } from '../core/precheck';

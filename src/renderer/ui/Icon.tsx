@@ -76,6 +76,8 @@ const PATHS = {
   heart: 'M12 20.5s-7.5-4.6-9-9.4C1.9 7.6 4 4.5 7.3 4.5c2 0 3.5 1.1 4.7 2.8 1.2-1.7 2.7-2.8 4.7-2.8 3.3 0 5.4 3.1 4.3 6.6-1.5 4.8-9 9.4-9 9.4z',
   workshop: 'M4 9.5h16l-1.6-5H5.6zM5 9.5V20h14V9.5M9.5 20v-5.5h5V20M4 9.5a2.7 2.7 0 005.3 0 2.7 2.7 0 005.4 0 2.7 2.7 0 005.3 0',
   pauseSmall: 'M8 5h3v14H8zM13 5h3v14h-3z',
+  phone: 'M7.5 2.5h9a1.5 1.5 0 011.5 1.5v16a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 016 20V4a1.5 1.5 0 011.5-1.5zM10.5 18.5h3',
+  chat: 'M5.5 4.5h13A1.5 1.5 0 0120 6v9a1.5 1.5 0 01-1.5 1.5h-7L7 20.5v-4H5.5A1.5 1.5 0 014 15V6a1.5 1.5 0 011.5-1.5zM8 9h8M8 12.5h5',
 } satisfies Record<string, string>;
 
 const FILLED = new Set<string>(['play', 'pause', 'stepBack', 'stepFwd', 'toStart', 'toEnd']);

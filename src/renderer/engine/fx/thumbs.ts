@@ -1,13 +1,14 @@
 // Thumbnails for effect, transition and filter cards: the real shader or
 // colour preset applied to sample photos, so mods get previews for free.
 import { effectiveAdjust } from '../../core/effects';
-import { createProject, makeClip, makeTrack, mediaMap } from '../../core/project';
+import { createProject, emptySlot, makeClip, makeTrack, mediaMap } from '../../core/project';
 import type { Clip, Project } from '../../core/types';
-import { buildItems } from '../items';
+import { buildItems, type SourceProvider } from '../items';
 import { loadLut } from '../lut';
 import { resolveScene, type LayerPlan } from '../../core/scene';
 import { Compositor, hexToRgb, type DrawItem } from '../gl';
 import { loadSample, sampleIfLoaded, type SampleId } from '../samples';
+import { slotSource } from '../slot';
 import { paramValues } from './registry';
 import { usesBeat, type FxDef } from './types';
 
@@ -196,10 +197,11 @@ const TPL_H = 270;
 
 /**
  * One frame of a project (a template with its slots drawn as placeholders),
- * fitted into a 16:9 picture. Media that is not a slot is left out.
+ * fitted into a 16:9 picture. Media that is not a slot is left out. `plainSlots`
+ * leaves out the numbers and names of the slots, which would cover the titles.
  */
-export function projectThumbnail(project: Project, at: number): string | null {
-  const key = `tpl:${at}:${JSON.stringify(project)}`;
+export function projectThumbnail(project: Project, at: number, plainSlots = false): string | null {
+  const key = `${plainSlots ? 'tpl-plain' : 'tpl'}:${at}:${JSON.stringify(project)}`;
   const hit = cache.get(key);
   if (hit) return hit;
   const { width: PW, height: PH } = project.settings;
@@ -207,8 +209,15 @@ export function projectThumbnail(project: Project, at: number): string | null {
   const comp = new Compositor(document.createElement('canvas'), { preserve: true });
   try {
     const media = mediaMap(project);
+    let drawn = media;
+    let provider: SourceProvider = { source: () => null };
+    if (plainSlots) {
+      // buildItems draws an empty slot with its number; one that seems to have a file it asks for here.
+      drawn = new Map([...media].map(([id, m]) => [id, emptySlot(m) ? { ...m, path: 'slot' } : m]));
+      provider = { source: (_plan, m) => (emptySlot(m && media.get(m.id)) ? slotSource(m!, true) : null) };
+    }
     comp.resize(Math.max(2, Math.round(PW * k)), Math.max(2, Math.round(PH * k)));
-    comp.render(buildItems(project, resolveScene(project, at, media), media, { source: () => null }, k, 'tpl:'), project.settings);
+    comp.render(buildItems(project, resolveScene(project, at, media), drawn, provider, k, 'tpl:'), project.settings);
     const out = document.createElement('canvas');
     out.width = TPL_W;
     out.height = TPL_H;

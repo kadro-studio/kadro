@@ -1,12 +1,13 @@
 // Placeholder picture for template slots that have no file yet: stripes, the
-// slot number and its name, at the slot's aspect ratio.
+// slot number and its name, at the slot's aspect ratio. `plain` leaves the stripes only, for a
+// small picture of a template, where the number would stand on the template's title.
 import type { MediaAsset } from '../core/types';
 import type { TexSource } from './gl';
 
 const MAX_SIDE = 640;
 const cache = new Map<string, HTMLCanvasElement>();
 
-function draw(m: MediaAsset): HTMLCanvasElement {
+function draw(m: MediaAsset, plain: boolean): HTMLCanvasElement {
   const aspect = m.width > 0 && m.height > 0 ? m.width / m.height : 16 / 9;
   const w = Math.round(aspect >= 1 ? MAX_SIDE : MAX_SIDE * aspect);
   const h = Math.round(aspect >= 1 ? MAX_SIDE / aspect : MAX_SIDE);
@@ -28,6 +29,7 @@ function draw(m: MediaAsset): HTMLCanvasElement {
     g.lineTo(x + h, h);
     g.stroke();
   }
+  if (plain) return c;
   const unit = Math.min(w, h);
   const r = unit * 0.16;
   g.fillStyle = 'rgba(255,255,255,0.1)';
@@ -45,12 +47,12 @@ function draw(m: MediaAsset): HTMLCanvasElement {
   return c;
 }
 
-export function slotSource(m: MediaAsset): TexSource {
-  const key = `${m.id}:${m.width}x${m.height}:${m.slot?.index}:${m.name}`;
+export function slotSource(m: MediaAsset, plain = false): TexSource {
+  const key = `${plain ? 'plain:' : ''}${m.id}:${m.width}x${m.height}:${m.slot?.index}:${m.name}`;
   let canvas = cache.get(key);
   if (!canvas) {
-    canvas = draw(m);
+    canvas = draw(m, plain);
     cache.set(key, canvas);
   }
-  return { key: `slot:${m.id}`, kind: 'element', el: canvas, width: canvas.width, height: canvas.height, version: key };
+  return { key: `${plain ? 'plain-slot' : 'slot'}:${m.id}`, kind: 'element', el: canvas, width: canvas.width, height: canvas.height, version: key };
 }

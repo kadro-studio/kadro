@@ -177,8 +177,8 @@ function json(text: string): unknown {
 /**
  * The error for a reply that failed (an error status, or a page that is not the workshop's JSON).
  * Refusals the renderer has words for become their tokens. Any other failure is told by its status as
- * WORKSHOP_HTTP_<status> (fix round 2e, AP-ui#3: these reached the user in English, as "Not signed in",
- * "Workshop is not available", "HTTP 503" or the server's own message): the renderer words it by kind
+ * WORKSHOP_HTTP_<status>, not in English words ("Not signed in", "HTTP 503") nor by the server's own
+ * message, which need not be in the user's language: the renderer words it by kind
  * in the user's language (403: not signed in, or no rights for a login the site takes; 404: not
  * available; the rest: the server failed, with the status). What the site said follows after ": ",
  * only for the renderer's console.warn. A refusal the plugin words itself (a 4xx other than 403 and
@@ -217,8 +217,8 @@ async function call<T>(method: string, route: string, body?: FormData, auth = fa
   if (!r.ok) throw replyError(r.status, data, text);
   // A page instead of the workshop's answer, though its status says it went well (a parked or suspended
   // site, a "coming soon" page): the request did not reach the workshop. It fails as such a page does with
-  // an error status (WORKSHOP_HTTP_<status>); it used to come back as null, so the caller reported
-  // success or broke on it (review of fix round 2e). An empty body (204) is still a success.
+  // an error status (WORKSHOP_HTTP_<status>): given back as null, the caller would report
+  // success or break on it. An empty body (204) is still a success.
   if (data === undefined) throw replyError(r.status, data, text);
   return data as T;
 }
@@ -293,7 +293,7 @@ export async function downloadItem(id: number): Promise<Uint8Array> {
   const url = checkUrl(`${apiBase()}/items/${Number(id)}/file`);
   const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(120000) });
   if (!r.ok) {
-    // As for the other requests (AP-ui#3; was "HTTP <status>"): a work that is gone says so (kw_not_found).
+    // Told by its status, as for the other requests: a work that is gone says so (kw_not_found).
     const text = await r.text().catch(() => '');
     throw replyError(r.status, json(text), text);
   }

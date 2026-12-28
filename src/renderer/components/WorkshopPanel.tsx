@@ -158,8 +158,8 @@ function Comments({ item }: { item: WorkshopItem }) {
   const canWrite = !!account && !refused && account.confirmed !== false;
   // A load that failed: what went wrong, and «Спробувати ще», which asks for that page again. A later
   // page («Показати ще») says so under the comments already shown, which stay; the first page where
-  // the list would be (comments shown before stay too: "could not refresh", AP-ui#2). The reason is
-  // worded here, in the interface language of the moment (AP-ui#1).
+  // the list would be (comments shown before stay too: "could not refresh"). The reason is
+  // worded here, in the interface language of the moment.
   const failed = state?.error ? (
     <>
       <span className="beat-warn">{t(state.refreshFailed ? 'ws.c.refreshFailed' : 'ws.c.loadFailed', { err: workshopErrText(state.error) })}</span>

@@ -138,7 +138,7 @@ export function shiftClipsAfter(track: Track, from: number, dt: number, except: 
  * clip (smooth slow motion: its copy has k frames for each frame of a range of its source), which may
  * play k × the range its copy's name records (shared/smoothCopy.ts usableLength). The copy is shorter
  * than that: a clip that played the range to its end was then cut by the copy at the next speed change
- * while its linked sound was not, and the pair came apart (AC2-speed#1). The missing tail holds the
+ * while its linked sound was not, and the pair came apart. The missing tail holds the
  * copy's last frame, as the end of any file does in the preview and the export: the source's last frame
  * (with the blend into it) is the one the copy cannot show, and past the picture of its source the clip
  * held that picture's last frame before as well. A plain clip of the copy (one dragged from the media

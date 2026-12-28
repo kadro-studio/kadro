@@ -65,6 +65,7 @@ function stillDuration(): number {
   return Math.max(0.5, usePrefs.getState().stillDuration || 5);
 }
 import { clearAutosave } from './autosave';
+import { captionOffset, isTallFrame } from './safezones';
 import { getFx } from '../engine/fx/registry';
 import { loadLut } from '../engine/lut';
 import { registerProjectFx, withEmbeddedFx } from './fxProject';
@@ -115,6 +116,8 @@ export interface PlaceOptions {
   newTrack?: boolean;
   /** Insert edit on the target track: later clips move right to make room. */
   insert?: boolean;
+  /** Make a file's clip a whole number of frames long, so that the next clip can start exactly at its end. */
+  wholeFrames?: boolean;
 }
 
 /**
@@ -243,7 +246,12 @@ export function addMediaClip(mediaId: string, opts: PlaceOptions = {}): void {
     kind = 'audio';
   }
   const timeBased = type === 'video' || type === 'audio';
-  const duration = timeBased && media.duration > 0 ? media.duration : stillDuration();
+  let duration = timeBased && media.duration > 0 ? media.duration : stillDuration();
+  if (opts.wholeFrames) {
+    // The part of a frame at the end is left out. A file gives its length to a millionth of a second and its rate rounded,
+    // so 61 frames can come out as 60.99999: a thousandth of a frame short still counts as the whole frame.
+    duration = Math.max(1, Math.floor(duration * fps() + 1e-3)) / fps();
+  }
   const clip = makeClip(type, { name: media.name, mediaId, duration });
   // Like Vegas: a video's sound goes to an audio track, linked to the picture.
   if (type === 'video' && media.hasAudio && usePrefs.getState().splitAudio) {
@@ -273,7 +281,9 @@ export function addTextClip(presetId: string, opts: PlaceOptions = {}, content?:
     animOut: { type: preset.animOut, duration: 0.5 },
   });
   clip.transform.x = Math.round(preset.x * width);
-  clip.transform.y = Math.round(preset.y * height);
+  // Subtitles in a tall frame stand above the part the platforms cover, like the automatic ones.
+  clip.transform.y =
+    preset.id === 'caption' && isTallFrame(width, height) ? captionOffset(style, style.content.split('\n').length, height) : Math.round(preset.y * height);
   placeNewClip(clip, 'video', opts);
 }
 
@@ -305,7 +315,7 @@ export async function applyLookPreset(clipIds: string[], presetId: string): Prom
     return f && f.clip.type !== 'audio' && !f.track.locked;
   });
   if (ids.length === 0) {
-    toast(t('toast.selectClipFirst'));
+    if (!takersLocked(clipIds)) toast(t('toast.selectClipFirst'));
     return;
   }
   await prepareLook(preset.look);
@@ -320,7 +330,7 @@ export async function applyLutToClips(clipIds: string[], lut: { path: string; na
     return f && f.clip.type !== 'audio' && !f.track.locked;
   });
   if (ids.length === 0) {
-    toast(t('toast.selectClipFirst'));
+    if (!takersLocked(clipIds)) toast(t('toast.selectClipFirst'));
     return;
   }
   if (!(await loadLut(lut.path))) {
@@ -398,6 +408,28 @@ export function updateClips(ids: string[], recipe: (c: Draft<Clip>) => void): vo
   });
 }
 
+/**
+ * True, with a message, when every one of these clips is on a locked track: what the user asked for then changes nothing,
+ * neither their linked clips nor others at the same time. One clip on an unlocked track is enough to go on (the locked
+ * ones are left out). updateClip and updateClips do not ask: who calls them does.
+ */
+export function allLocked(ids: string[]): boolean {
+  const p = st().project;
+  const found = ids.map((id) => findClip(p, id)).filter((f) => !!f);
+  if (found.length === 0 || found.some((f) => !f.track.locked)) return false;
+  toast(t('dyn.clipLocked'), 'error');
+  return true;
+}
+
+/** allLocked for a change that only some clips can take (by default all but sound clips): the others do not count. */
+function takersLocked(ids: string[], takes = (c: Clip): boolean => c.type !== 'audio'): boolean {
+  const p = st().project;
+  return allLocked(ids.filter((id) => {
+    const f = findClip(p, id);
+    return !!f && takes(f.clip);
+  }));
+}
+
 function editableSelection(): string[] {
   const p = st().project;
   return st().selection.filter((id) => {
@@ -406,8 +438,12 @@ function editableSelection(): string[] {
   });
 }
 
-/** Cuts clips at `time` (the selection, or everything there); linked partners are cut with them. */
+/**
+ * Cuts clips at `time` (the selection, or everything there); linked partners are cut with them. Clips asked for by name
+ * that are all on locked tracks stop it: it must not cut their partners alone, nor everything else there instead.
+ */
 export function splitAt(time: number, ids?: string[], linked = st().linking): void {
+  if (ids && allLocked(ids)) return;
   const p = st().project;
   const tt = snapToFrame(time, fps());
   let targets = ids ?? editableSelection();
@@ -703,23 +739,32 @@ export function prepareDetach(p: Project, clipId: string): { audio: Clip; apply:
 /** Moves a video's sound to a linked clip on an audio track; the video itself falls silent. */
 export function detachAudio(clipId: string): void {
   const s = prepareDetach(st().project, clipId);
-  if (!s) return;
+  if (!s || allLocked([clipId])) return;
   edit(s.apply);
   select([clipId, s.audio.id]);
 }
 
 /** Gives a video whose separate sound was deleted its own sound back. */
 export function restoreAudio(clipId: string): void {
+  if (allLocked([clipId])) return;
   updateClip(clipId, (c) => {
     c.detached = false;
     delete c.link;
   });
 }
 
-/** Links clips so they are selected, moved, trimmed and cut together. */
+/**
+ * Links clips so they are selected, moved, trimmed and cut together. One of them on a locked track stops it: linking only
+ * the others would take them out of the pairs they are in.
+ */
 export function linkClips(ids: string[]): void {
-  const editable = ids.filter((id) => findClip(st().project, id));
+  const p = st().project;
+  const editable = ids.filter((id) => findClip(p, id));
   if (editable.length < 2) return;
+  if (editable.some((id) => findClip(p, id)?.track.locked)) {
+    toast(t('dyn.clipLocked'), 'error');
+    return;
+  }
   const link = uid();
   updateClips(editable, (c) => {
     c.link = link;
@@ -727,9 +772,14 @@ export function linkClips(ids: string[]): void {
   toast(t('link.done', { n: editable.length }), 'success');
 }
 
-/** Unlinks clips from their partners, so each is edited on its own. */
+/**
+ * Unlinks clips from their partners, so each is edited on its own. A partner on a locked track keeps its link: left alone
+ * with it, it no longer counts as linked (pairedLinks).
+ */
 export function unlinkClips(ids: string[]): void {
-  const all = withPartners(st().project, ids);
+  if (allLocked(ids)) return;
+  const p = st().project;
+  const all = withPartners(p, ids).filter((id) => !findClip(p, id)?.track.locked);
   if (all.length === 0) return;
   updateClips(all, (c) => {
     delete c.link;
@@ -739,12 +789,13 @@ export function unlinkClips(ids: string[]): void {
 
 export const FADE_CURVES: FadeCurve[] = ['fast', 'linear', 'slow', 'smooth', 'sharp'];
 
-/** Changes a clip's fade-in or fade-out (length and/or curve), and the linked partners' at the same edge. */
+/** Changes a clip's fade-in or fade-out (length and/or curve), and the linked partners' at the same edge (not on locked tracks). */
 export function setFade(clipId: string, side: 'in' | 'out', patch: { len?: number; curve?: FadeCurve }): void {
   const p = st().project;
   const f = findClip(p, clipId);
-  if (!f) return;
-  const ids = [clipId, ...(st().linking ? edgePartners(p, f.clip, side === 'in' ? 'l' : 'r').map((x) => x.clip.id) : [])];
+  if (!f || allLocked([clipId])) return;
+  const partners = st().linking ? edgePartners(p, f.clip, side === 'in' ? 'l' : 'r').filter((x) => !x.track.locked) : [];
+  const ids = [clipId, ...partners.map((x) => x.clip.id)];
   updateClips(ids, (c) => {
     if (patch.len !== undefined) {
       const len = clamp(patch.len, 0, Math.max(0, c.duration - (side === 'in' ? c.fadeOut : c.fadeIn)));
@@ -784,10 +835,15 @@ function onFieldStep(v: number, k: number, up: boolean): number {
   return ((Math.abs(x - n) <= 1e-9 ? n : up ? Math.ceil(x) : Math.floor(x)) / 100) * k;
 }
 
-/** The clips a speed change moves (this one first), each one's speed relative to it, and the speeds they get. */
+/**
+ * The clips a speed change moves (this one first), each one's speed relative to it, and the speeds they get. Partners on
+ * locked tracks are left out: they keep their speed and set no limit.
+ */
 function fitSpeed(p: Project, clipId: string, speed: number, linking: boolean) {
   const ids = (linking ? withPartners(p, [clipId]) : [clipId]).filter((id) => {
-    const type = findClip(p, id)?.clip.type;
+    const f = findClip(p, id);
+    if (f?.track.locked && id !== clipId) return false;
+    const type = f?.clip.type;
     return type === 'video' || type === 'audio';
   });
   const main = findClip(p, clipId)?.clip;
@@ -905,7 +961,7 @@ function sameShape(a: Clip | undefined, b: Clip): boolean {
 }
 
 export function setSpeed(clipId: string, speed: number): void {
-  if (findClip(st().project, clipId)) edit(speedRecipe(clipId, speed));
+  if (findClip(st().project, clipId) && !allLocked([clipId])) edit(speedRecipe(clipId, speed));
 }
 
 function defaultParams(type: string): Record<string, number> | undefined {
@@ -924,7 +980,10 @@ export function applyTransitionTo(clipIds: string[], type: string): void {
     const f = findClip(p, id);
     return f && f.clip.type !== 'audio' && !f.track.locked;
   });
-  if (ids.length === 0) return;
+  if (ids.length === 0) {
+    takersLocked(clipIds);
+    return;
+  }
   updateClips(ids, (c) => {
     // A new transition gets the user's default length; replacing one keeps its length.
     if (c.transition.type === 'none' || c.transition.duration <= 0) c.transition.duration = usePrefs.getState().transitionDuration;
@@ -943,7 +1002,7 @@ export function addEffect(clipIds: string[], type: string): void {
     return f && f.clip.type !== 'audio' && f.clip.type !== 'color' && !f.track.locked;
   });
   if (ids.length === 0) {
-    toast(t('toast.selectClipFirst'));
+    if (!takersLocked(clipIds, (c) => c.type !== 'audio' && c.type !== 'color')) toast(t('toast.selectClipFirst'));
     return;
   }
   updateClips(ids, (c) => {
@@ -973,7 +1032,7 @@ export function applyFilter(clipIds: string[], filterId: string): void {
     return f && f.clip.type !== 'audio' && !f.track.locked;
   });
   if (ids.length === 0) {
-    toast(t('toast.selectClipFirst'));
+    if (!takersLocked(clipIds)) toast(t('toast.selectClipFirst'));
     return;
   }
   updateClips(ids, (c) => {
@@ -1053,7 +1112,7 @@ export async function grabFrozenFrame(): Promise<FrozenFrame | null> {
   if (!m) return null;
   const at = snapToFrame(st().playhead, fps());
   const sourceTime = Math.min(m.duration - 0.5 / fps(), sourceTimeAt(f.clip, at - f.clip.start));
-  // A frame that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+  // A frame that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console.
   const png = await api.extractFrame(m.path, Math.max(0, sourceTime)).catch((e: unknown) => {
     throw new Error(toolFailText(e, clipLabel(st().project, f.clip)));
   });
@@ -1288,7 +1347,7 @@ export async function reverseClip(clipId: string): Promise<void> {
     });
     toast(t('toast.reversed'), 'success');
   } catch (e) {
-    // The clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3, round 2e).
+    // The clip named, why in a few words; ffmpeg's lines to the console.
     toast(toolFailText(e, clipLabel(p, f.clip)), 'error');
   }
 }
@@ -1480,6 +1539,43 @@ export function createNewProject(name: string, format: string, fps: number): voi
   setPrefs({ newProjectFormat: format, newProjectFps: fps });
   clearWaveforms();
   loadProject(freshProject(name.trim() || t('top.untitled')), null);
+}
+
+/** The frame rates offered for a new project (any other is set in the project settings). */
+export const NEW_PROJECT_FPS = [24, 25, 30, 50, 60];
+
+/**
+ * Gives the open project a shape: 'WxH' at the user's frame rate for new projects, or 'auto' (the first video
+ * decides). One undo step; the files already added stay, and so does the user's default for new projects.
+ * Nothing changes when the project has this shape already, whatever its frame rate.
+ */
+export function setProjectShape(format: string): void {
+  const s = st();
+  const p = s.project;
+  const m = /^(\d+)x(\d+)$/.exec(format);
+  if (!m && format !== 'auto') return;
+  const width = m ? Number(m[1]) : 0;
+  const height = m ? Number(m[2]) : 0;
+  if (m ? !p.autoFormat && p.settings.width === width && p.settings.height === height : p.autoFormat) return;
+  // Choosing a shape for an untouched project is no work to lose: it stays clean, so that closing it or opening
+  // another one asks nothing. A project with a file or with changes counts the shape as a change, like any edit.
+  const untouched = !isDirty(s) && s.filePath === null;
+  const { newProjectFps } = usePrefs.getState();
+  edit((d) => {
+    if (m) {
+      d.settings.width = width;
+      d.settings.height = height;
+      d.settings.fps = NEW_PROJECT_FPS.includes(newProjectFps) ? newProjectFps : 30;
+      delete d.autoFormat;
+      return;
+    }
+    const start = createProject().settings;
+    d.settings.width = start.width;
+    d.settings.height = start.height;
+    d.settings.fps = start.fps;
+    d.autoFormat = true; // the last key, where a saved project has it
+  });
+  if (untouched) useEditor.setState({ savedProject: st().project });
 }
 
 export async function openProjectFile(path?: string): Promise<void> {

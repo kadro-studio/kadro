@@ -1,11 +1,13 @@
 // Caption lines from Whisper's segments: a segment that repeats what was said at a seam of the windows
 // transformers.js reads a long sound in is dropped, a segment too long for one caption is split where a sentence
 // or a clause ends (else between words, or between characters in Chinese and Japanese), and each caption is
-// wrapped into two lines.
+// wrapped into two lines. In a tall frame the lines are shorter (MAX_LINE_TALL).
 import { ASR_CHUNK_SECONDS, ASR_STRIDE_SECONDS, type AsrChunk } from './protocol';
 
 /** Units in a caption line: a wide character (Chinese, Japanese, Korean) counts two, any other one. */
 export const MAX_LINE = 42;
+/** The same in a tall frame (9:16): the letters are as large, the frame is narrower and has buttons at the right. */
+export const MAX_LINE_TALL = 22;
 /** A caption has at most two lines. */
 export const MAX_CAPTION = 2 * MAX_LINE;
 /** A caption longer than this (seconds) and wider than one line is split as well. */
@@ -102,7 +104,7 @@ function bestCut(text: string, cost: Record<Kind, number>, fit = Infinity): Cut 
   return best;
 }
 
-/** Text without wide characters: two lines balanced at a space, exactly as before this change. */
+/** Text without wide characters: two lines cut at a space, as equal in their number of characters as they can be. */
 function wrapSpaced(text: string): string {
   if (text.length <= MAX_LINE) return text;
   const words = text.split(/\s+/);
@@ -120,8 +122,42 @@ function wrapSpaced(text: string): string {
   return best;
 }
 
-/** Breaks a caption into at most two balanced lines; Chinese and Japanese between characters (never before a closing mark). */
-export function wrapCaption(text: string): string {
+/** Lines of at most `max` units, as few as possible and about equal; only a single longer word goes over. */
+export function fitLines(text: string, max: number): string[] {
+  const line = text.trim();
+  const at = cuts(line).map((c) => ({ end: c.left.length, next: line.length - c.right.length }));
+  const fill = (limit: number): string[] => {
+    const out: string[] = [];
+    let from = 0;
+    while (textWidth(line.slice(from)) > limit) {
+      const ahead = at.filter((c) => c.end > from);
+      if (!ahead.length) break;
+      let cut = ahead[0];
+      for (const c of ahead) {
+        if (textWidth(line.slice(from, c.end)) > limit) break;
+        cut = c;
+      }
+      out.push(line.slice(from, cut.end));
+      from = cut.next;
+    }
+    return [...out, line.slice(from)];
+  };
+  const most = fill(max);
+  const widest = (l: string[]) => Math.max(...l.map(textWidth));
+  for (let limit = Math.ceil(textWidth(line) / most.length); limit < max; limit++) {
+    const l = fill(limit);
+    if (l.length === most.length && widest(l) <= widest(most)) return l;
+  }
+  return most;
+}
+
+/**
+ * Breaks a caption into at most two balanced lines; Chinese and Japanese between characters (never before a closing
+ * mark). With `max` (units in a line, 42 by default) other than the default, into lines of at most that many units:
+ * two for a caption splitCaption made with the same `max`.
+ */
+export function wrapCaption(text: string, max = MAX_LINE): string {
+  if (max !== MAX_LINE) return fitLines(text, max).join('\n');
   if (!WIDE.test(text)) return wrapSpaced(text);
   if (textWidth(text) <= MAX_LINE) return text;
   const cut = bestCut(text, WRAP_COST, MAX_LINE);
@@ -138,17 +174,18 @@ function spoken(s: string): number {
 /**
  * A segment too long for one caption (over two lines, or over 7 s and over one line) in parts, cut where a
  * sentence or clause ends when that keeps the parts near equal, else between words (characters); each part
- * gets the share of the segment's time its share of the letters is.
+ * gets the share of the segment's time its share of the letters is. A line has at most `max` units (42 by default).
  */
-export function splitCaption(c: AsrChunk): AsrChunk[] {
+export function splitCaption(c: AsrChunk, max = MAX_LINE): AsrChunk[] {
   const w = textWidth(c.text);
-  if (!(w > MAX_CAPTION || (c.end - c.start > MAX_CAPTION_SECONDS && w > MAX_LINE))) return [c];
-  const cut = bestCut(c.text, SPLIT_COST);
+  const over = max === MAX_LINE ? w > MAX_CAPTION : fitLines(c.text, max).length > 2;
+  if (!(over || (c.end - c.start > MAX_CAPTION_SECONDS && w > max))) return [c];
+  const cut = bestCut(c.text, SPLIT_COST, max === MAX_LINE ? Infinity : 2 * max);
   if (!cut) return [c];
   const l = spoken(cut.left);
   const r = spoken(cut.right);
   const at = c.start + (c.end - c.start) * (l + r > 0 ? l / (l + r) : 0.5);
-  return [...splitCaption({ text: cut.left, start: c.start, end: at }), ...splitCaption({ text: cut.right, start: at, end: c.end })];
+  return [...splitCaption({ text: cut.left, start: c.start, end: at }, max), ...splitCaption({ text: cut.right, start: at, end: c.end }, max)];
 }
 
 /** Words of a text for comparing: lower case, no punctuation; Chinese and Japanese as pairs of characters. */
@@ -199,7 +236,7 @@ export function windowSeams(seconds: number): number[] {
  * - The same words again right after a caption make it longer (a repeated line, or Whisper looping).
  * - transformers.js 4.3.1 leaves the last segment of a window open and joins it with the next window's words up to
  *   the seam, so the one segment that crosses a seam holds both windows' words. When they did not line up, it says
- *   again what the captions around it say (the user report's case I). Such a segment is dropped when it has at least
+ *   again what the captions around it say. Such a segment is dropped when it has at least
  *   4 words and 80 % of them are said in the stretch both windows heard (seam ± STRIDE): in the captions kept
  *   before it that end in that stretch and in the segments after it that start in it. A segment that overlaps the
  *   caption before it is judged the same way (around its own times).
@@ -227,7 +264,10 @@ export function dropSeamRepeats(chunks: readonly AsrChunk[], seconds: number): A
   return out;
 }
 
-/** The captions of Whisper's segments (seconds of the sound read, `seconds` long): repeats dropped, long ones split. */
-export function captionLines(chunks: readonly AsrChunk[], seconds: number): AsrChunk[] {
-  return dropSeamRepeats(chunks, seconds).flatMap(splitCaption);
+/**
+ * The captions of Whisper's segments (seconds of the sound read, `seconds` long): repeats dropped, those too long for
+ * two lines of `max` units (42 by default) split.
+ */
+export function captionLines(chunks: readonly AsrChunk[], seconds: number, max = MAX_LINE): AsrChunk[] {
+  return dropSeamRepeats(chunks, seconds).flatMap((c) => splitCaption(c, max));
 }

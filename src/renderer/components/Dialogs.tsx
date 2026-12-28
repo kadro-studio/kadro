@@ -12,11 +12,12 @@ import { api } from '../api';
 import { APP_NAME, SITE_URL, SOURCE_URL } from '../../shared/brand';
 import { markedRange, openDialog } from '../store/actions';
 import { edit, useEditor } from '../store/editor';
-import { Icon } from '../ui/Icon';
+import { Icon, type IconName } from '../ui/Icon';
 import { IconButton } from '../ui/controls';
 import { deletePreset, saveExportPreset, usePresets, type ExportPreset } from '../store/presets';
 import { Modal } from './Modal';
 import { PrecheckPanel, usePrecheck } from './PrecheckPanel';
+import { SaveReminder } from './SaveReminder';
 import { BackgroundDialog, FreezeHeroDialog, SubtitlesDialog } from './AiDialog';
 import { CreditsDialog, EnhanceDialog, PasteAttributesDialog, VoiceoverDialog, type EnhanceKind } from './ToolDialogs';
 
@@ -95,6 +96,19 @@ function RecoveryDialog({ data }: { data: AutosaveData }) {
 
 const FORMATS: ExportFormat[] = ['mp4', 'mp4-hevc', 'webm', 'mov-prores', 'gif', 'mp3', 'wav'];
 const EXT: Record<ExportFormat, string> = { mp4: 'mp4', 'mp4-hevc': 'mp4', webm: 'webm', 'mov-prores': 'mov', gif: 'gif', mp3: 'mp3', wav: 'wav' };
+/**
+ * What counts as the extension of a typed file name: the ending of a media file. Any other text after the last dot
+ * belongs to the name ("my film v1.2", "trip 25.12.2026").
+ */
+const MEDIA_EXT = /\.(?:mp4|m4v|mov|mkv|webm|avi|gif|mp3|wav|m4a|aac|flac|ogg|opus)$/i;
+/** A path that ends in a slash names a folder: no extension is added to it. */
+const FOLDER_PATH = /[\\/]$/;
+/**
+ * A path that names its folder in full (a drive or a network share), by the rule of the main process (main/paths.ts
+ * isLocalPath): a file it does not take could be neither shown in its folder nor played from this window. A name without
+ * its folder would land in the folder Kadro was started from.
+ */
+const FULL_PATH = /^(?:[a-zA-Z]:[\\/]|[\\/]{2}(?![.?]+[\\/])[^\\/]+[\\/][^\\/]+)/;
 const HEIGHTS = [2160, 1440, 1080, 720, 480, 360];
 const HW_NAMES: Record<HwEncoder, string> = { nvenc: 'NVIDIA NVENC', qsv: 'Intel Quick Sync', amf: 'AMD AMF' };
 
@@ -147,6 +161,20 @@ function simpleStart(s: ProjectSize) {
   return { id, ...presetFields(p, s) };
 }
 
+/** The project's own size and rate as an MP4 of high quality: what Custom settings open on. */
+const PROJECT_FIELDS = { format: 'mp4', short: 0, fps: 0, quality: 'high' } as const;
+
+/**
+ * The cards of Simple mode: four of the ready presets, named by where the video goes. A card fills the fields exactly
+ * as choosing its preset does.
+ */
+const CARDS: { id: string; icon: IconName; title: I18nKey; note?: I18nKey }[] = [
+  { id: 'b:youtube', icon: 'play', title: 'export.card.youtube' },
+  { id: 'b:social', icon: 'phone', title: 'export.card.social' },
+  { id: 'b:messenger', icon: 'chat', title: 'export.card.messenger', note: 'export.card.small' },
+  { id: 'b:mp3', icon: 'music', title: 'export.card.sound' },
+];
+
 /** The short reason of each read problem (core/readProblem.ts PROBLEM_TEXT): the export window says it when it renders. */
 const READ_PROBLEM: Record<ReadProblem, I18nKey> = { notFound: 'beat.errNotFound', noSound: 'beat.errNoSound', unreadable: 'beat.errUnreadable' };
 
@@ -186,20 +214,32 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   /** 0 = the format's default. */
   const [audioBitrate, setAudioBitrate] = useState(initial?.audioBitrate ?? 0);
   const [presetId, setPresetId] = useState(initial?.id ?? '');
+  // Simple mode shows cards in place of the form; "More settings" swaps the form in, for as long as the window is open.
+  const [full, setFull] = useState(false);
+  const cards = simple && !full;
   const myPresets = usePresets((p) => p.exports);
   const [outPath, setOutPath] = useState('');
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<ExportOutcome | null>(null);
+  /** The file the shown result is about: the file field may change after the export. */
+  const [doneFile, setDoneFile] = useState('');
+  /** How long that file plays, in seconds: the project and the marked part may change after the export too. */
+  const [doneLength, setDoneLength] = useState(0);
+  /** Why the last press of Play opened nothing. */
+  const [playProblem, setPlayProblem] = useState<'' | 'missing' | 'failed'>('');
   const [paused, setPaused] = useState(false);
   const token = useRef<CancelToken>({ cancelled: false });
+  /** A press of Play waits for its answer. */
+  const opening = useRef(false);
+  const resultRef = useRef<HTMLDivElement>(null);
   const encoder = usePrefs((p) => p.encoder);
   // Plain values from the store: an object built in the selector would change on every read.
   const markIn = useEditor((s) => s.project.markIn ?? null);
   const markOut = useEditor((s) => s.project.markOut ?? null);
   const marked = useMemo(() => (markIn != null || markOut != null ? markedRange() : null), [markIn, markOut, duration]);
   const [useRange, setUseRange] = useState(!!marked);
-  // Batch B (B1b): the pre-export check, on what this export would contain. Advice only.
+  // The pre-export check, on what this export would contain. Advice only.
   const check = usePrecheck({ presetId, format, range: useRange && marked ? marked : undefined });
   const [hw, setHw] = useState<HwEncoder[]>([]);
   useEffect(() => {
@@ -221,8 +261,9 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   const applyPreset = (id: string) => {
     setPresetId(id);
     const p = BUILTIN_EXPORTS.find((x) => x.id === id) ?? myPresets.find((x) => x.id === id);
-    if (!p) return;
-    const f = presetFields(p, s);
+    if (p) fillFields(presetFields(p, s));
+  };
+  const fillFields = (f: ReturnType<typeof presetFields>) => {
     setFormat(f.format);
     setHeight(f.height);
     setCustomHeight(f.customHeight);
@@ -231,6 +272,23 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     setBitrate(f.bitrate);
     setAudioBitrate(f.audioBitrate);
   };
+
+  // A project no card fits without lowering its rate has a card of its own, and starts on it.
+  const own = presetFields(PROJECT_FIELDS, s);
+  const ownCard = simple && !initial;
+  const ownActive =
+    presetId === '' && format === own.format && height === own.height && fps === own.fps && quality === own.quality && bitrate === own.bitrate && audioBitrate === own.audioBitrate;
+  const cardActive = CARDS.some((c) => c.id === presetId) || (ownCard && ownActive);
+  /** What the settings are called when no card gives them. */
+  const chosenName = () => {
+    const p = BUILTIN_EXPORTS.find((x) => x.id === presetId);
+    return p ? t(p.nameKey) : (myPresets.find((x) => x.id === presetId)?.name ?? t('export.preset.custom'));
+  };
+  /** The card for the vertical platforms gives a project that is not vertical no other shape, and says so. */
+  const staysLine: I18nKey | undefined = s.width > s.height ? 'export.card.staysWide' : s.width === s.height ? 'export.card.staysSquare' : undefined;
+  /** The picture and the rate a card gives this project: a preset may lower the rate or enlarge a small picture. */
+  const cardFacts = (f: ReturnType<typeof presetFields>) =>
+    AUDIO_ONLY.includes(f.format) ? f.format.toUpperCase() : `${even((s.width * f.height) / s.height)}×${even(f.height)} · ${t('common.fps', { fps: f.fps })}`;
 
   const saveAsPreset = async () => {
     const saved = await saveExportPreset({
@@ -252,27 +310,38 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     return formatBytes(((bitrate * 1e6 + audio) / 8) * seconds, t);
   })();
 
+  // A saved project offers a file beside it. Only an empty field is filled: saving the project while the window is open
+  // must not replace a path chosen or typed before.
   useEffect(() => {
     player.pause();
     const base = (project.name || 'video').replace(/[\\/:*?"<>|]/g, '_');
     const dir = filePath ? filePath.replace(/[\\/][^\\/]*$/, '') : '';
-    setOutPath(dir ? `${dir}\\${base}.${EXT.mp4}` : '');
+    if (dir) setOutPath((p) => p || `${dir}\\${base}.${EXT[format]}`);
   }, [project.name, filePath]);
 
-  // Keep the extension in sync with the chosen format.
+  // Keep the extension in sync with the chosen format; a name without one gets it. An empty field and a folder stay.
+  // Spaces typed or pasted around the path are no part of it: behind one the extension would not be seen.
   useEffect(() => {
-    setOutPath((p) => (p ? p.replace(/\.[^.\\/]+$/, '') + '.' + EXT[format] : p));
+    setOutPath((typed) => {
+      const p = typed.trim();
+      return p && !FOLDER_PATH.test(p) ? `${p.replace(MEDIA_EXT, '')}.${EXT[format]}` : p;
+    });
     if (format === 'gif') {
       setHeight((x) => Math.min(x, 480));
       setFps((x) => Math.min(x, 15));
     }
   }, [format]);
 
+  // In a low window the result stands below the visible part of the form.
+  useEffect(() => {
+    if (result) resultRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [result, playProblem]);
+
   const heights = useMemo(() => heightChoices(s.height), [s.height]);
 
   const browse = async () => {
     const base = (project.name || 'video').replace(/[\\/:*?"<>|]/g, '_');
-    const p = await api.saveFileDialog(outPath || `${base}.${EXT[format]}`, [{ name: t(`fmt.${format}` as I18nKey), extensions: [EXT[format]] }]);
+    const p = await api.saveFileDialog(outPath.trim() || `${base}.${EXT[format]}`, [{ name: t(`fmt.${format}` as I18nKey), extensions: [EXT[format]] }]);
     if (p) setOutPath(p);
     return p;
   };
@@ -280,16 +349,21 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
   const start = async () => {
     // The check never holds the export back: one still running stops (findings already shown stay).
     if (check.running) check.cancel();
-    let target = outPath;
-    if (!target) {
+    let target = outPath.trim();
+    // Nothing typed, or no full path (a name without its folder): the dialog asks for the folder and offers the typed name.
+    if (!FULL_PATH.test(target)) {
       const p = await browse();
       if (!p) return;
       target = p;
     }
+    // ffmpeg chooses the kind of file by the extension: a name with one is used as typed, any other gets the format's.
+    if (!MEDIA_EXT.test(target) && !FOLDER_PATH.test(target)) target += `.${EXT[format]}`;
     token.current = { cancelled: false };
+    opening.current = false;
     setPaused(false);
     setRunning(true);
     setResult(null);
+    setPlayProblem('');
     setProgress(null);
     const range = useRange && marked ? marked : undefined;
     let r: ExportOutcome;
@@ -330,11 +404,62 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
     // the main process does not open (main/paths.ts NOT_LOCAL) in words.
     if (r.error) r = { ...r, error: r.error.replace(/^Error invoking remote method '[^']+': (Error: )?/, '').split('KADRO_NOT_LOCAL_FILE').join(t('media.notLocal')) };
     setResult(r);
-    if (r.ok) setOutPath(target);
+    if (r.ok) {
+      setOutPath(target);
+      setDoneFile(target);
+      setDoneLength(range ? range.end - range.start : duration);
+    }
+  };
+
+  const play = async () => {
+    // Pressed again before the answer: one press opens one player.
+    if (opening.current) return;
+    opening.current = true;
+    setPlayProblem('');
+    // An answer that comes after the next export has started is about the old file.
+    const shown = token.current;
+    try {
+      const r = await api.playExport(doneFile).catch(() => 'failed' as const);
+      if (r !== 'ok' && token.current === shown) setPlayProblem(r);
+    } finally {
+      if (token.current === shown) opening.current = false;
+    }
   };
 
   const pct = progress ? Math.round((progress.frame / progress.total) * 100) : 0;
   const eta = progress && progress.etaSeconds > 0 ? formatDuration(progress.etaSeconds) : '';
+
+  /** How long the part that will be exported is, in seconds. An empty project has none, also when a part is still marked. */
+  const exported = duration > 0 && useRange && marked ? marked.end - marked.start : duration;
+  // The same control stands in both views.
+  const rangeField = marked && (
+    <div className="field" style={{ gridColumn: '1 / -1' }}>
+      <label className="field-label">{t('export.range')}</label>
+      <div className="seg">
+        <button className={!useRange ? 'active' : ''} disabled={running} onClick={() => setUseRange(false)}>
+          {t('export.rangeAll')}
+        </button>
+        <button className={useRange ? 'active' : ''} disabled={running} onClick={() => setUseRange(true)}>
+          {t('export.rangeMarked', { a: formatDuration(marked.start), b: formatDuration(marked.end) })}
+        </button>
+      </div>
+    </div>
+  );
+  /** `line`: a line of its own under the facts. */
+  const card = (c: { id: string; icon: IconName; title: I18nKey; note?: I18nKey; line?: I18nKey }, f: ReturnType<typeof presetFields>, active: boolean, choose: () => void) => (
+    <button key={c.id} type="button" className={active ? 'export-card active' : 'export-card'} aria-pressed={active} disabled={running} onClick={choose}>
+      <Icon name={c.icon} size={20} />
+      <span className="export-card-text">
+        <strong>{t(c.title)}</strong>
+        <span>
+          {cardFacts(f)}
+          {c.note && ` · ${t(c.note)}`}
+        </span>
+        {c.line && <span>{t(c.line)}</span>}
+      </span>
+      {active && <Icon name="check" size={16} className="export-card-check" />}
+    </button>
+  );
 
   return (
     <Modal
@@ -386,191 +511,211 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
       <div className="field">
         <label className="field-label">{t('export.file')}</label>
         <div className="file-row">
-          <input className="text-input" value={outPath} onChange={(e) => setOutPath(e.target.value)} disabled={running} />
+          <input
+            className="text-input"
+            value={outPath}
+            placeholder={simple ? t('export.filePick') : undefined}
+            onChange={(e) => setOutPath(e.target.value)}
+            disabled={running}
+          />
           <button className="btn" onClick={() => void browse()} disabled={running}>
             {t('common.browse')}
           </button>
         </div>
       </div>
-      <div className="field">
-        <label className="field-label">{t('export.preset')}</label>
-        <div className="file-row">
-          <select className="select" value={presetId} disabled={running} onChange={(e) => applyPreset(e.target.value)}>
-            <option value="">{t('export.preset.custom')}</option>
-            <optgroup label={t('export.preset.builtIn')}>
-              {BUILTIN_EXPORTS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {t(p.nameKey)}
-                </option>
-              ))}
-            </optgroup>
-            {myPresets.length > 0 && (
-              <optgroup label={t('export.preset.mine')}>
-                {myPresets.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
+      {cards ? (
+        <>
+          <div className="field">
+            <span className="field-label" id="export-cards">
+              {t('export.cards')}
+            </span>
+            <div className="export-cards" role="group" aria-labelledby="export-cards">
+              {CARDS.map((c) => {
+                const p = BUILTIN_EXPORTS.find((x) => x.id === c.id);
+                return p && card({ ...c, line: c.id === 'b:social' ? staysLine : undefined }, presetFields(p, s), presetId === c.id, () => applyPreset(c.id));
+              })}
+              {ownCard &&
+                card({ id: 'own', icon: 'film', title: 'export.card.project' }, own, ownActive, () => {
+                  setPresetId('');
+                  fillFields(own);
+                })}
+            </div>
+            {!cardActive && <span className="export-other">{t('export.card.other', { name: chosenName() })}</span>}
+          </div>
+          {rangeField}
+        </>
+      ) : (
+        <>
+          <div className="field">
+            <label className="field-label">{t('export.preset')}</label>
+            <div className="file-row">
+              <select className="select" value={presetId} disabled={running} onChange={(e) => applyPreset(e.target.value)}>
+                <option value="">{t('export.preset.custom')}</option>
+                <optgroup label={t('export.preset.builtIn')}>
+                  {BUILTIN_EXPORTS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {t(p.nameKey)}
+                    </option>
+                  ))}
+                </optgroup>
+                {myPresets.length > 0 && (
+                  <optgroup label={t('export.preset.mine')}>
+                    {myPresets.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <IconButton icon="save" title={t('presets.saveExport')} disabled={running} onClick={() => void saveAsPreset()} />
+              {myPresets.some((p) => p.id === presetId) && (
+                <IconButton icon="trash" title={t('common.delete')} disabled={running} onClick={() => void deletePreset('exports', presetId).then(() => setPresetId(''))} />
+              )}
+            </div>
+          </div>
+          <div className="grid-2">
+            <div className="field">
+              <label className="field-label">{t('export.format')}</label>
+              <select className="select" value={format} disabled={running} onChange={(e) => manual(setFormat)(e.target.value as ExportFormat)}>
+                {FORMATS.map((f) => (
+                  <option key={f} value={f}>
+                    {t(`fmt.${f}` as I18nKey)}
                   </option>
                 ))}
-              </optgroup>
-            )}
-          </select>
-          <IconButton icon="save" title={t('presets.saveExport')} disabled={running} onClick={() => void saveAsPreset()} />
-          {myPresets.some((p) => p.id === presetId) && (
-            <IconButton icon="trash" title={t('common.delete')} disabled={running} onClick={() => void deletePreset('exports', presetId).then(() => setPresetId(''))} />
-          )}
-        </div>
-      </div>
-      <div className="grid-2">
-        <div className="field">
-          <label className="field-label">{t('export.format')}</label>
-          <select className="select" value={format} disabled={running} onChange={(e) => manual(setFormat)(e.target.value as ExportFormat)}>
-            {FORMATS.map((f) => (
-              <option key={f} value={f}>
-                {t(`fmt.${f}` as I18nKey)}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="field">
-          <label className="field-label">{t('export.quality')}</label>
-          <select
-            className="select"
-            value={supportsBitrate && bitrate ? 'bitrate' : quality}
-            disabled={running}
-            onChange={(e) => manual((v: string) => {
-              if (v === 'bitrate') {
-                // A sensible start: about 0.1 bit per pixel per frame.
-                setBitrate(Math.max(1, Math.round((width * h * fps * 0.1) / 1e6)));
-              } else {
-                setBitrate(null);
-                setQuality(v as ExportQuality);
-              }
-            })(e.target.value)}
-          >
-            <option value="high">{t('export.q.high')}</option>
-            <option value="medium">{t('export.q.medium')}</option>
-            <option value="low">{t('export.q.low')}</option>
-            {supportsBitrate && <option value="bitrate">{t('export.q.bitrate')}</option>}
-          </select>
-        </div>
-        {supportsBitrate && bitrate !== null && (
-          <div className="field">
-            <label className="field-label">{t('export.bitrate')}</label>
-            <input
-              className="text-input"
-              type="number"
-              min={0.5}
-              max={400}
-              step={0.5}
-              value={bitrate}
-              disabled={running}
-              onChange={(e) => manual(setBitrate)(Math.min(400, Math.max(0.5, Number(e.target.value) || 0.5)))}
-            />
-          </div>
-        )}
-        {supportsAudioRate && (
-          <div className="field">
-            <label className="field-label">{t('export.audioBitrate')}</label>
-            <select className="select" value={audioBitrate} disabled={running} onChange={(e) => manual(setAudioBitrate)(Number(e.target.value))}>
-              <option value={0}>{t('export.audioAuto')}</option>
-              {AUDIO_RATES.map((r) => (
-                <option key={r} value={r}>
-                  {r} kbit/s
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        {!audioOnly && (
-          <>
+              </select>
+            </div>
             <div className="field">
-              <label className="field-label">{t('export.resolution')}</label>
+              <label className="field-label">{t('export.quality')}</label>
               <select
                 className="select"
-                value={customHeight ? 'custom' : height}
+                value={supportsBitrate && bitrate ? 'bitrate' : quality}
                 disabled={running}
                 onChange={(e) => manual((v: string) => {
-                  if (v === 'custom') setCustomHeight(true);
-                  else {
-                    setCustomHeight(false);
-                    setHeight(Number(v));
+                  if (v === 'bitrate') {
+                    // A sensible start: about 0.1 bit per pixel per frame.
+                    setBitrate(Math.max(1, Math.round((width * h * fps * 0.1) / 1e6)));
+                  } else {
+                    setBitrate(null);
+                    setQuality(v as ExportQuality);
                   }
                 })(e.target.value)}
               >
-                {heights.map((x) => (
-                  <option key={x} value={x}>
-                    {x === s.height ? t('export.projectRes', { w: s.width, h: s.height }) : `${even((s.width * x) / s.height)}×${even(x)}`}
-                  </option>
-                ))}
-                <option value="custom">{customHeight ? `${width}×${h}` : t('export.customRes')}</option>
+                <option value="high">{t('export.q.high')}</option>
+                <option value="medium">{t('export.q.medium')}</option>
+                <option value="low">{t('export.q.low')}</option>
+                {supportsBitrate && <option value="bitrate">{t('export.q.bitrate')}</option>}
               </select>
             </div>
-            {customHeight && (
+            {supportsBitrate && bitrate !== null && (
               <div className="field">
-                <label className="field-label">{t('export.height')}</label>
+                <label className="field-label">{t('export.bitrate')}</label>
                 <input
                   className="text-input"
                   type="number"
-                  min={16}
-                  max={8192}
-                  step={2}
-                  value={height}
+                  min={0.5}
+                  max={400}
+                  step={0.5}
+                  value={bitrate}
                   disabled={running}
-                  onChange={(e) => manual(setHeight)(Math.min(8192, Math.max(16, Number(e.target.value) || 16)))}
+                  onChange={(e) => manual(setBitrate)(Math.min(400, Math.max(0.5, Number(e.target.value) || 0.5)))}
                 />
               </div>
             )}
-            <div className="field">
-              <label className="field-label">{t('export.fps')}</label>
-              <select className="select" value={fps} disabled={running} onChange={(e) => manual(setFps)(Number(e.target.value))}>
-                {[...new Set([s.fps, 10, 12, 15, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120])].sort((a, b) => a - b).map((x) => (
-                  <option key={x} value={x}>
-                    {t('common.fps', { fps: x })}
+            {supportsAudioRate && (
+              <div className="field">
+                <label className="field-label">{t('export.audioBitrate')}</label>
+                <select className="select" value={audioBitrate} disabled={running} onChange={(e) => manual(setAudioBitrate)(Number(e.target.value))}>
+                  <option value={0}>{t('export.audioAuto')}</option>
+                  {AUDIO_RATES.map((r) => (
+                    <option key={r} value={r}>
+                      {t('export.kbps', { n: r })}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {!audioOnly && (
+              <>
+                <div className="field">
+                  <label className="field-label">{t('export.resolution')}</label>
+                  <select
+                    className="select"
+                    value={customHeight ? 'custom' : height}
+                    disabled={running}
+                    onChange={(e) => manual((v: string) => {
+                      if (v === 'custom') setCustomHeight(true);
+                      else {
+                        setCustomHeight(false);
+                        setHeight(Number(v));
+                      }
+                    })(e.target.value)}
+                  >
+                    {heights.map((x) => (
+                      <option key={x} value={x}>
+                        {x === s.height ? t('export.projectRes', { w: s.width, h: s.height }) : `${even((s.width * x) / s.height)}×${even(x)}`}
+                      </option>
+                    ))}
+                    <option value="custom">{customHeight ? `${width}×${h}` : t('export.customRes')}</option>
+                  </select>
+                </div>
+                {customHeight && (
+                  <div className="field">
+                    <label className="field-label">{t('export.height')}</label>
+                    <input
+                      className="text-input"
+                      type="number"
+                      min={16}
+                      max={8192}
+                      step={2}
+                      value={height}
+                      disabled={running}
+                      onChange={(e) => manual(setHeight)(Math.min(8192, Math.max(16, Number(e.target.value) || 16)))}
+                    />
+                  </div>
+                )}
+                <div className="field">
+                  <label className="field-label">{t('export.fps')}</label>
+                  <select className="select" value={fps} disabled={running} onChange={(e) => manual(setFps)(Number(e.target.value))}>
+                    {[...new Set([s.fps, 10, 12, 15, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 120])].sort((a, b) => a - b).map((x) => (
+                      <option key={x} value={x}>
+                        {t('common.fps', { fps: x })}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </>
+            )}
+            {rangeField}
+            {usesEncoderChoice && (
+              <div className="field" style={{ gridColumn: '1 / -1' }}>
+                <label className="field-label">{t('export.encoder')}</label>
+                <select
+                  className="select"
+                  value={encoder}
+                  disabled={running}
+                  onChange={(e) => setPrefs({ encoder: e.target.value as EncoderChoice })}
+                >
+                  <option value="auto">
+                    {t('export.enc.auto')}
+                    {hw.length ? ` — ${HW_NAMES[hw[0]]}` : ` — ${t('export.enc.cpu')}`}
                   </option>
-                ))}
-              </select>
-            </div>
-          </>
-        )}
-        {marked && (
-          <div className="field" style={{ gridColumn: '1 / -1' }}>
-            <label className="field-label">{t('export.range')}</label>
-            <div className="seg">
-              <button className={!useRange ? 'active' : ''} disabled={running} onClick={() => setUseRange(false)}>
-                {t('export.rangeAll')}
-              </button>
-              <button className={useRange ? 'active' : ''} disabled={running} onClick={() => setUseRange(true)}>
-                {t('export.rangeMarked', { a: formatDuration(marked.start), b: formatDuration(marked.end) })}
-              </button>
-            </div>
+                  <option value="cpu">{t('export.enc.cpu')}</option>
+                  {hw.map((x) => (
+                    <option key={x} value={x}>
+                      {HW_NAMES[x]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
-        )}
-        {usesEncoderChoice && (
-          <div className="field" style={{ gridColumn: '1 / -1' }}>
-            <label className="field-label">{t('export.encoder')}</label>
-            <select
-              className="select"
-              value={encoder}
-              disabled={running}
-              onChange={(e) => setPrefs({ encoder: e.target.value as EncoderChoice })}
-            >
-              <option value="auto">
-                {t('export.enc.auto')}
-                {hw.length ? ` — ${HW_NAMES[hw[0]]}` : ` — ${t('export.enc.cpu')}`}
-              </option>
-              <option value="cpu">{t('export.enc.cpu')}</option>
-              {hw.map((x) => (
-                <option key={x} value={x}>
-                  {HW_NAMES[x]}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-      </div>
+        </>
+      )}
       <div className="panel-hint" style={{ margin: 0 }}>
         {t('export.summary', {
-          duration: formatDuration(useRange && marked ? marked.end - marked.start : duration),
+          // A part shorter than half a second is not «0:00»; an empty project is.
+          duration: formatDuration(exported > 0 ? Math.max(1, exported) : 0),
           w: audioOnly ? '—' : width,
           h: audioOnly ? '—' : h,
           fps: audioOnly ? '—' : fps,
@@ -602,53 +747,78 @@ function ExportDialog({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       )}
-      {result?.ok && (
-        <div className="success-box">
-          <Icon name="check" size={20} />
-          {/* styles.css: this column can shrink and wrap, so the button stays inside the box. */}
-          <span>
-            {t('export.done')}
-            {result.stats && (
-              <span className="panel-hint" style={{ display: 'block', margin: 0 }}>
-                {t('export.doneStats', {
-                  time: formatDuration(result.stats.seconds),
-                  fps: (result.stats.frames / Math.max(0.001, result.stats.seconds)).toFixed(1),
-                  encoder: result.encoder ?? '',
-                })}
+      {result && (
+        <div className="export-result" ref={resultRef}>
+          {result.ok && (
+            <div className="success-box">
+              <Icon name="check" size={20} />
+              {/* styles.css: this column can shrink and wrap, so the button stays inside the box. */}
+              <span>
+                {t('export.done')}
+                {result.stats && (
+                  <span className="panel-hint">
+                    {t('export.doneStats', {
+                      // A very short film is a second long and its export took a second, not «0:00».
+                      length: formatDuration(Math.max(1, doneLength)),
+                      time: formatDuration(Math.max(1, result.stats.seconds)),
+                    })
+                      // Each part stays whole; styles.css hides the dot when the second part goes to a line of its own.
+                      .split(' · ')
+                      .map((part, i) => (
+                        <span key={i}>
+                          {i > 0 && <span className="done-dot"> · </span>}
+                          {part}
+                        </span>
+                      ))}
+                  </span>
+                )}
               </span>
-            )}
-          </span>
-          <button className="btn small" onClick={() => api.showItemInFolder(outPath)}>
-            {t('export.showFile')}
-          </button>
+              {/* detail counts the clicks of a double-click: its second click opens nothing, however quick the answer was. */}
+              <button className="btn small" onClick={(e) => e.detail < 2 && void play()}>
+                <Icon name="playSmall" size={14} />
+                {t('export.play')}
+              </button>
+              <button className="btn small" onClick={() => api.showItemInFolder(doneFile)}>
+                {t('export.showFile')}
+              </button>
+            </div>
+          )}
+          {result.ok && playProblem && <div className="export-warn">{t(playProblem === 'missing' ? 'export.playMissing' : 'export.playFailed')}</div>}
+          {/* Music whose sound could not be read ("song.mp3: file not found"): a warning of its own under the result,
+              said in the language the window shows now, reasons included. */}
+          {result.ok && !!result.beatErrors?.length && (
+            <div className="export-warn">{t('export.noBeat', { list: result.beatErrors.map((x) => `${x.name}: ${t(READ_PROBLEM[x.problem])}`).join('; ') })}</div>
+          )}
+          {/* Files not found, whose pictures the export left out (as 0.4.1 did): one warning naming them («Цей файл…» for one). */}
+          {result.ok && !!result.missing?.length && (
+            <div className="export-warn">{t(result.missing.length === 1 ? 'export.missingFile' : 'export.missingFiles', { list: result.missing.join(', ') })}</div>
+          )}
+          {/* Pictures that are there but could not be read (damaged), left out as 0.4.1 left them out: one more. */}
+          {result.ok && !!result.unreadable?.length && (
+            <div className="export-warn">{t(result.unreadable.length === 1 ? 'export.unreadableFile' : 'export.unreadableFiles', { list: result.unreadable.join(', ') })}</div>
+          )}
+          {/* Files that broke off in the middle of a clip (damaged or incomplete): one line each, with the time from which
+              the clip stands still or, on a speed curve, is silent. */}
+          {result.ok &&
+            result.stops?.map((x, i) => (
+              <div key={i} className="export-warn">
+                {t(x.what === 'sound' ? 'export.soundStops' : 'export.pictureStops', { name: x.name, time: formatDuration(x.at) })}
+              </div>
+            ))}
+          {!result.ok && (
+            <>
+              <strong className="error-title">{t('export.failed')}</strong>
+              <div className="error-box">{result.failure ? readFailureText(t, result.failure) : result.error}</div>
+            </>
+          )}
+          {result.ok && <SaveReminder />}
         </div>
       )}
-      {/* Music whose sound could not be read ("song.mp3: file not found"): a warning of its own under the result,
-          said in the language the window shows now, reasons included. */}
-      {result?.ok && !!result.beatErrors?.length && (
-        <div className="export-warn">{t('export.noBeat', { list: result.beatErrors.map((x) => `${x.name}: ${t(READ_PROBLEM[x.problem])}`).join('; ') })}</div>
-      )}
-      {/* Files not found, whose pictures the export left out (as 0.4.1 did): one warning naming them («Цей файл…» for one). */}
-      {result?.ok && !!result.missing?.length && (
-        <div className="export-warn">{t(result.missing.length === 1 ? 'export.missingFile' : 'export.missingFiles', { list: result.missing.join(', ') })}</div>
-      )}
-      {/* Pictures that are there but could not be read (damaged), left out as 0.4.1 left them out: one more. */}
-      {result?.ok && !!result.unreadable?.length && (
-        <div className="export-warn">{t(result.unreadable.length === 1 ? 'export.unreadableFile' : 'export.unreadableFiles', { list: result.unreadable.join(', ') })}</div>
-      )}
-      {/* Files that broke off in the middle of a clip (damaged or incomplete): one line each, with the time from which
-          the clip stands still or, on a speed curve, is silent. */}
-      {result?.ok &&
-        result.stops?.map((x, i) => (
-          <div key={i} className="export-warn">
-            {t(x.what === 'sound' ? 'export.soundStops' : 'export.pictureStops', { name: x.name, time: formatDuration(x.at) })}
-          </div>
-        ))}
-      {result && !result.ok && (
-        <>
-          <strong className="error-title">{t('export.failed')}</strong>
-          <div className="error-box">{result.failure ? readFailureText(t, result.failure) : result.error}</div>
-        </>
+      {simple && (
+        <button type="button" className="link-btn export-more" aria-expanded={full} disabled={running} onClick={() => setFull(!full)}>
+          <Icon name={full ? 'chevronUp' : 'chevronDown'} size={12} />
+          {t(full ? 'export.less' : 'export.more')}
+        </button>
       )}
     </Modal>
   );

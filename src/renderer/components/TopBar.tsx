@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { menus } from '../commands';
 import { useT } from '../i18n';
+import { withShortcut } from '../keymap';
 import { openDialog } from '../store/actions';
 import { isDirty, useEditor } from '../store/editor';
 import { setPrefs, usePrefs } from '../store/prefs';
@@ -17,6 +18,8 @@ export function TopBar() {
   const name = useEditor((s) => s.project.name);
   const dirty = useEditor((s) => isDirty(s));
   const simple = usePrefs((p) => p.simpleMode);
+  // The Export button's tooltip shows the key, so the bar follows a changed keymap.
+  usePrefs((p) => p.keymap);
   // Re-render menus when relevant state changes.
   useEditor(useShallow((s) => [s.selection.length, s.past.length, s.future.length, s.clipboard]));
 
@@ -76,7 +79,7 @@ export function TopBar() {
         <button className="icon-btn" title={t('menu.projectSettings')} onClick={() => openDialog('settings')}>
           <Icon name="settings" />
         </button>
-        <button className="btn primary export-btn" onClick={() => openDialog('export')}>
+        <button className="btn primary export-btn" title={withShortcut(t('top.exportTip'), 'export')} onClick={() => openDialog('export')}>
           <Icon name="export" size={14} />
           {t('top.export')}
         </button>

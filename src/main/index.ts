@@ -19,6 +19,7 @@ import * as updates from './updates';
 import * as templates from './templates';
 import * as storage from './storage';
 import { renameRetrying, whileHeld } from './fsretry';
+import { isLocalPath } from './paths';
 import { APP_NAME, TITLE_BAR_COLOR, TITLE_BAR_HEIGHT, TITLE_BAR_SYMBOLS } from '../shared/brand';
 import type {
   Appearance,
@@ -34,6 +35,7 @@ import type {
   MatteSpec,
   MediaKind,
   MediaProbe,
+  PlayResult,
   SoundCheckSpec,
   StabilizeOptions,
   StorageKind,
@@ -137,9 +139,11 @@ function connectWorker(role: WorkerRole): void {
 
 function startWorker(role: WorkerRole): void {
   const child = utilityProcess.fork(path.join(__dirname, '../worker/index.js'), [], { serviceName: `${APP_NAME} ${role}` });
-  // The worker's render.ts says how many exports it runs (Settings → Performance: hold jobs, keep awake).
-  child.on('message', (m: { type?: string; count?: unknown } | null) => {
+  // The worker's render.ts says how many exports it runs (Settings → Performance: hold jobs, keep awake), and which
+  // file each finished export wrote ("Play" in the export window).
+  child.on('message', (m: { type?: string; count?: unknown; path?: unknown } | null) => {
     if (m?.type === 'exportJobs') perf.exportJobs(role, Number(m.count) || 0);
+    else if (m?.type === 'exportDone') exportFinished(m.path);
   });
   child.on('exit', () => {
     // Its exports ended with it.
@@ -152,6 +156,34 @@ function startWorker(role: WorkerRole): void {
     connectWorker(role);
   });
   workers[role] = child;
+}
+
+// ---------------------------------------------------------------------------
+// "Play" after an export: the file opens in the program Windows has for it. The page asks with a path, and a path
+// from the page is not trusted: opening a file can run a program. So only a file whose export ended well since
+// Kadro was started is opened, as render.ts named it here, and only one with the extension of an export.
+
+const finishedExports = new Set<string>();
+const EXPORT_EXTENSIONS = new Set(['.mp4', '.webm', '.mov', '.gif', '.mp3', '.wav']);
+
+function exportFinished(p: unknown): void {
+  if (isLocalPath(p)) finishedExports.add(p);
+}
+
+async function playExport(p: unknown): Promise<PlayResult> {
+  if (!isLocalPath(p) || !finishedExports.has(p) || !EXPORT_EXTENSIONS.has(path.extname(p).toLowerCase())) return 'failed';
+  try {
+    if (!(await fs.promises.stat(p)).isFile()) return 'missing';
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'failed';
+  }
+  try {
+    // '' when Windows opened it, else its reason (no program for this kind of file).
+    return (await shell.openPath(path.normalize(p))) === '' ? 'ok' : 'failed';
+  } catch {
+    return 'failed';
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +305,7 @@ function createWindow(): void {
 function registerIpc(): void {
   // Exports run here too when the page has no worker channel (the IPC fallback).
   render.onExportJobs((n) => perf.exportJobs('main', n));
+  render.onExportDone(exportFinished);
   ipcMain.handle('dialog:openMedia', async () => {
     const r = await dialog.showOpenDialog(win!, {
       properties: ['openFile', 'multiSelections'],
@@ -347,7 +380,7 @@ function registerIpc(): void {
     mediaTasks.get(taskId)?.abort();
   });
   ipcMain.handle('media:loudness', (_e, p: string, start: number, duration: number) => media.measureLoudness(p, start, duration));
-  // The pre-export check (batch B, B1b): the export's mix, heard once; media:cancelTask stops it.
+  // The pre-export check: the export's mix, heard once; media:cancelTask stops it.
   ipcMain.handle('media:soundCheck', (_e, spec: SoundCheckSpec, taskId: string) => cancellable(taskId, (signal) => render.soundCheck(spec, signal)));
   ipcMain.handle('library:search', (_e, q: LibrarySearch) => library.searchLibrary(q));
   ipcMain.handle('library:download', (e, item: LibraryItem, taskId: string) => library.downloadLibraryItem(item, taskProgress(e, taskId)));
@@ -431,7 +464,10 @@ function registerIpc(): void {
     win.setBackgroundColor(color);
     win.setTitleBarOverlay({ color, symbolColor, height: Math.round(TITLE_BAR_HEIGHT * zoom) });
   });
-  ipcMain.on('app:showItem', (_e, p: string) => shell.showItemInFolder(p));
+  ipcMain.on('app:showItem', (_e, p: unknown) => {
+    if (isLocalPath(p)) shell.showItemInFolder(path.normalize(p));
+  });
+  ipcMain.handle('export:play', (_e, p: unknown) => playExport(p));
   ipcMain.on('app:toggleDevTools', () => win?.webContents.toggleDevTools());
   ipcMain.handle('app:storage', () => storage.storageInfo());
   ipcMain.handle('app:clearStorage', (_e, kind: StorageKind) => storage.clearStorage(kind));

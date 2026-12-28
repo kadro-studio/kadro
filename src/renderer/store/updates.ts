@@ -10,19 +10,50 @@ import { setPrefs, usePrefs } from './prefs';
 
 const START_DELAY = 8000;
 
-export const useUpdates = create<{ status: UpdateStatus; dismissed: boolean; updatedTo: string | null }>(() => ({
+/** The edition of Simple mode this version has (the preference `simpleSeen` holds the one the person knows). */
+const SIMPLE_EDITION = 2;
+
+interface Updates {
+  status: UpdateStatus;
+  /** "Later" was chosen for the version found. */
+  dismissed: boolean;
+  /** The version the app was just updated to, until its card is closed. */
+  updatedTo: string | null;
+  /** Someone who already used Simple mode has not been told yet what moved in it. */
+  simpleNews: boolean;
+}
+
+export const useUpdates = create<Updates>(() => ({
   status: { state: 'idle' },
   dismissed: false,
   updatedTo: null,
+  simpleNews: false,
 }));
+
+/**
+ * The one card the corner of the window shows: a version to install or download, else what moved in Simple mode (only
+ * while the mode is on), else what the app was updated to. A card that has to wait comes when the one before it is gone.
+ */
+export function cornerCard(s: Updates, simpleMode: boolean): 'version' | 'simple' | 'updated' | null {
+  if (!s.dismissed && (s.status.state === 'ready' || s.status.state === 'available')) return 'version';
+  if (s.simpleNews && simpleMode) return 'simple';
+  return s.updatedTo ? 'updated' : null;
+}
+
+/** The card about Simple mode is answered: it does not come again, and no second card about the update follows it. */
+export function closeSimpleNews(): void {
+  setPrefs({ simpleSeen: SIMPLE_EDITION });
+  useUpdates.setState({ simpleNews: false, updatedTo: null });
+}
 
 /** Listens to the main process; returns the unsubscribe function. */
 export function initUpdates(): () => void {
   const off = api.onUpdateStatus((status) => useUpdates.setState({ status }));
   void api.updateStatus().then((status) => useUpdates.setState({ status }));
-  // After an update, say once what changed.
+  // After an update, say once what changed (never in automated runs, where firstRun is false).
   void api.appInfo().then((info) => {
-    const seen = usePrefs.getState().seenVersion;
+    const { seenVersion: seen, simpleMode, simpleSeen } = usePrefs.getState();
+    if (info.firstRun && simpleMode && simpleSeen < SIMPLE_EDITION) useUpdates.setState({ simpleNews: true });
     if (seen && seen !== info.version && info.firstRun) useUpdates.setState({ updatedTo: info.version });
     if (seen !== info.version) setPrefs({ seenVersion: info.version });
   });

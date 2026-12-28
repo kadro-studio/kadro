@@ -27,13 +27,13 @@ import { IconButton } from '../ui/controls';
 import { Modal } from './Modal';
 
 /** A frame a little into the template, where titles and effects are usually on screen. */
-function previewTime(duration: number): number {
+export function previewTime(duration: number): number {
   return Math.min(duration * 0.3, 1.2);
 }
 
 function TemplateCard({ entry }: { entry: TemplateEntry }) {
   const t = useT();
-  const thumb = useMemo(() => projectThumbnail(entry.data.project, previewTime(entry.duration)), [entry]);
+  const thumb = useMemo(() => projectThumbnail(entry.data.project, previewTime(entry.duration), true), [entry]);
   const { width, height } = entry.data.project.settings;
   return (
     <div className="tpl-card">

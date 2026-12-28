@@ -18,7 +18,8 @@ import { grabFrozenFrame, placeFrozenFrame, type PictureEdges } from '../store/a
 import { asTool, toolFailText } from '../store/readFail';
 import { clipLabel } from '../core/clipNames';
 import { swapClipMedia } from '../core/mediaswap';
-import { captionLines, wrapCaption } from './captions';
+import { captionOffset, isTallFrame } from '../store/safezones';
+import { captionLines, fitLines, MAX_LINE, MAX_LINE_TALL, wrapCaption } from './captions';
 import { matte, transcribe } from './client';
 import { loadSystemLanguages, resolveAsrLanguage } from './languages';
 import { ASR_SAMPLE_RATE, MATTE_MODEL, type AiProgress, type AsrChunk } from './protocol';
@@ -30,12 +31,17 @@ export interface CancelFlag {
 /** Shortest time a caption stays on screen, and between the starts of two captions (seconds). */
 const MIN_CAPTION = 0.6;
 
+/** Units in a subtitle line of a project of this size. */
+const lineLimit = (s: { width: number; height: number }) => (isTallFrame(s.width, s.height) ? MAX_LINE_TALL : MAX_LINE);
+
 /**
  * Adds subtitle text clips on a new top video track as one undo step. A caption lasts at least MIN_CAPTION.
  * `onTime` (automatic subtitles): each caption starts when its words do (MIN_CAPTION after the one before it at
  * the earliest) and is never moved later because the one before it runs long: that one ends where this one
  * starts. Otherwise (an imported file), and for a segment that starts before the one before it (out of order),
  * a caption waits until the one before it ends, as before.
+ * In a tall frame (9:16 or narrower) the lines are shorter and the block stands above the part the platforms cover;
+ * a file's cues, times and own line breaks stay as they are.
  */
 export function placeSubtitles(chunks: AsrChunk[], offset: number, speed: number, wrap = true, onTime = false): number {
   const p = useEditor.getState().project;
@@ -45,6 +51,8 @@ export function placeSubtitles(chunks: AsrChunk[], offset: number, speed: number
   const style = { ...defaultTextStyle(), ...preset.style };
   style.fontSize = Math.round(style.fontSize * k);
   style.backgroundPadding = Math.round(style.backgroundPadding * k);
+  const tall = isTallFrame(width, height);
+  const max = lineLimit(p.settings);
   const clips: Clip[] = [];
   let lastEnd = 0;
   for (const c of chunks) {
@@ -53,9 +61,13 @@ export function placeSubtitles(chunks: AsrChunk[], offset: number, speed: number
     const start = onTime && prev && own >= prev.start ? Math.max(prev.start + MIN_CAPTION, own) : Math.max(lastEnd, own);
     const end = Math.max(start + MIN_CAPTION, offset + c.end / speed);
     if (prev && lastEnd > start) prev.duration = start - prev.start;
-    const content = wrap ? wrapCaption(c.text) : c.text;
+    const content = wrap
+      ? wrapCaption(c.text, max)
+      : tall
+        ? c.text.split('\n').flatMap((l) => fitLines(l, max)).join('\n')
+        : c.text;
     const clip = makeClip('text', { name: content.split('\n')[0], start, duration: end - start, text: { ...style, content } });
-    clip.transform.y = Math.round(preset.y * height);
+    clip.transform.y = tall ? captionOffset(style, content.split('\n').length, height) : Math.round(preset.y * height);
     clips.push(clip);
     lastEnd = end;
   }
@@ -88,7 +100,7 @@ export async function autoSubtitles(
   const found = opts.clipId ? findClip(p, opts.clipId) : null;
   if (found && clipHasAudio(found.clip, media) && found.clip.mediaId) {
     const m = media.get(found.clip.mediaId)!;
-    // A sound that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console (AP-beat#3).
+    // A sound that cannot be read: the clip named, why in a few words; ffmpeg's lines to the console.
     audio = await asTool(api.readPcm(m.path, found.clip.in, found.clip.duration * found.clip.speed), clipLabel(p, found.clip));
     offset = found.clip.start;
     speed = found.clip.speed;
@@ -110,7 +122,9 @@ export async function autoSubtitles(
   const language = resolveAsrLanguage(opts.language, await loadSystemLanguages());
   // The samples go to the worker (transferred, so `audio` is empty afterwards): the length first, for the seams.
   const seconds = audio.length / ASR_SAMPLE_RATE;
-  const chunks = captionLines(await transcribe(audio, opts.model, language, onProgress), seconds);
+  const heard = await transcribe(audio, opts.model, language, onProgress);
+  // The project's size is read after the wait: it may have changed, and placeSubtitles reads it now too.
+  const chunks = captionLines(heard, seconds, lineLimit(useEditor.getState().project.settings));
   // Along a speed curve each phrase is placed where its words are actually heard.
   if (curved) {
     const clip = curved;
@@ -129,19 +143,22 @@ function srtTime(t0: number): string {
   return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms % 1000, 3)}`;
 }
 
-/** Writes the text clips (the subtitle track if there is one) as an .srt file. */
-export async function exportSrt(): Promise<boolean> {
+/**
+ * Writes the text clips (the subtitle track if there is one) as an .srt file. 'empty': the project has no text to
+ * write, so nothing was asked; 'cancelled': the save window was closed without a file.
+ */
+export async function exportSrt(): Promise<'saved' | 'empty' | 'cancelled'> {
   const p = useEditor.getState().project;
   const subsTrack = p.tracks.find((tr) => tr.name === t('ai.subsTrack') && tr.clips.some((c) => c.type === 'text'));
   const clips = (subsTrack ? subsTrack.clips : p.tracks.flatMap((tr) => tr.clips))
     .filter((c) => c.type === 'text' && c.text)
     .sort((a, b) => a.start - b.start);
-  if (clips.length === 0) return false;
+  if (clips.length === 0) return 'empty';
   const body = clips.map((c, i) => `${i + 1}\n${srtTime(c.start)} --> ${srtTime(clipEnd(c))}\n${c.text!.content}\n`).join('\n');
   const path = await api.saveFileDialog(`${p.name || 'subtitles'}.srt`, [{ name: 'SubRip', extensions: ['srt'] }]);
-  if (!path) return false;
+  if (!path) return 'cancelled';
   await api.writeText(path, body);
-  return true;
+  return 'saved';
 }
 
 async function loadImagePixels(url: string): Promise<{ data: Uint8ClampedArray; width: number; height: number; canvas: HTMLCanvasElement }> {
@@ -211,10 +228,11 @@ export async function removeBackground(clipId: string, onProgress: (p: AiProgres
   const found = findClip(p, clipId);
   const m = found?.clip.mediaId ? p.media.find((x) => x.id === found.clip.mediaId) : undefined;
   if (!found || !m || (found.clip.type !== 'video' && found.clip.type !== 'image')) throw new Error(t('toast.selectClipFirst'));
+  if (found.track.locked) throw new Error(t('dyn.clipLocked'));
   const clip = found.clip;
   const base = m.name.replace(/\.[^.]+$/, '');
   // The clip's file that cannot be read, or its copy that cannot be made: the clip named, why in a few words; what
-  // ffmpeg (or for a picture, the browser) said to the console (AP-beat#3). The AI model's own errors stay as they are.
+  // ffmpeg (or for a picture, the browser) said to the console. The AI model's own errors stay as they are.
   const label = clipLabel(p, clip);
 
   if (clip.type === 'image') {

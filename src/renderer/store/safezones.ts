@@ -1,10 +1,13 @@
-// Safe-zones overlay state (batch B, B1a; design-b1a.md). Kept in memory only: every start is «off».
+// Safe-zones overlay state. Kept in memory only: every start is «off».
 import { create } from 'zustand';
 import type { t as translate } from '../i18n';
 
 export type ZonePlatform = 'tiktok' | 'reels' | 'shorts';
 export type ZoneChoice = 'off' | ZonePlatform;
-/** Covered share of the frame on each side. Numbers for 1080x1920, as fractions (see design-b1a.md for the sources). */
+/**
+ * Covered share of the frame on each side. Numbers for 1080x1920, as fractions: Reels from the Facebook ads guide
+ * (Instagram Reels, image), Shorts from Google Ads help (answer 13547298), TikTok's is made of those two (see approx).
+ */
 export interface Zone {
   top: number;
   bottom: number;
@@ -39,6 +42,25 @@ export function nextZone(cur: ZoneChoice): ZoneChoice {
 /** Pure: whether a project of this size is 9:16 (a 1 % tolerance covers 1080x1920, 720x1280, 1088x1920 and so on). */
 export function isVertical916(width: number, height: number): boolean {
   return height > 0 && Math.abs(width / height - 9 / 16) < (9 / 16) * 0.01;
+}
+
+/** Pure: 9:16 or narrower (a tall phone screen): the frames the three platforms show over the whole screen. */
+export function isTallFrame(width: number, height: number): boolean {
+  return isVertical916(width, height) || width / height < 9 / 16;
+}
+
+/** The part of the height covered at the bottom, the largest of the three platforms. */
+const COVERED_BOTTOM = Math.max(...Object.values(ZONES).map((z) => z.bottom));
+
+/**
+ * Pure: a subtitle's offset from the frame centre (project px) in a tall frame. The block's lower edge stands half a
+ * line above the part the platforms cover, whatever the number of lines, so a line added by hand (the block grows
+ * from its centre) still ends above it.
+ */
+export function captionOffset(s: { fontSize: number; lineHeight: number; backgroundPadding: number }, lines: number, height: number): number {
+  const line = s.fontSize * s.lineHeight;
+  const half = (lines * line) / 2 + s.backgroundPadding + 4; // 4: the margin engine/text.ts adds round the box
+  return Math.floor(height / 2 - COVERED_BOTTOM * height - line / 2 - half);
 }
 
 export function setSafeZone(p: ZoneChoice): void {

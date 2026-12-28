@@ -625,9 +625,16 @@ class Player implements SourceProvider {
     }
     for (const track of p.tracks) {
       for (const c of track.clips) {
-        if (!c.mediaId || (c.type !== 'video' && c.type !== 'audio')) continue;
+        if (!c.mediaId || (c.type !== 'video' && c.type !== 'audio' && c.type !== 'image')) continue;
         const m = media.get(c.mediaId);
         if (!m || !playable(m, runtime[m.id])) continue;
+        const soon = playing && c.start > t && c.start - t < PRELOAD_AHEAD;
+        if (c.type === 'image') {
+          // A photo that starts soon is loaded now, so that its first frame is not black. Only a drawn one is decoded.
+          // A hidden track is not drawn, so its photos are not loaded.
+          if (soon && !track.hidden) this.image(m, runtime[m.id]);
+          continue;
+        }
         const inside = t >= c.start && t < clipEnd(c);
         if (inside && clipHasAudio(c, media)) {
           const local = t - c.start;
@@ -641,7 +648,7 @@ class Player implements SourceProvider {
             const st = m.duration > 0 ? Math.min(raw, Math.max(0, m.duration - 0.5 / fps)) : raw;
             wanted.set(c.id, { clip: c, m, sourceTime: st, active: true, gain, local });
           }
-        } else if (playing && !wanted.has(c.id) && c.start > t && c.start - t < PRELOAD_AHEAD) {
+        } else if (soon && !wanted.has(c.id)) {
           wanted.set(c.id, { clip: c, m, sourceTime: c.in, active: false, gain: 0, local: 0 });
         }
       }

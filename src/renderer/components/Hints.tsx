@@ -47,11 +47,13 @@ export function MediaTip() {
   const t = useT();
   // The tip is about files: a double-click on an unfilled template slot asks for its file instead.
   const hasFile = useEditor((s) => s.project.media.some((m) => !emptySlot(m)));
+  // A double-click puts the file in another place in Simple mode (LeftPanel.tsx, addFromBin).
+  const simple = usePrefs((p) => p.simpleMode);
   if (!useTip('media') || !hasFile) return null;
   return (
     <div className="media-tip">
       <Icon name="info" size={14} />
-      <span>{t('media.tip')}</span>
+      <span>{t(simple ? 'media.tipSimple' : 'media.tip')}</span>
       <button className="icon-btn tiny" title={t('common.hideTip')} onClick={() => hideTip('media')}>
         <Icon name="close" size={12} />
       </button>

@@ -1,5 +1,6 @@
 // Keyboard shortcuts: every command can be bound to any key combination.
 import { useEffect, useMemo, useState } from 'react';
+import { OLD_NAMES } from '../core/oldNames';
 import { searchNorm } from '../core/searchNorm';
 import { useT, type I18nKey } from '../i18n';
 import {
@@ -33,20 +34,23 @@ const MOUSE: { key: I18nKey; keys: MouseKey[] }[] = [
 const keyName = (k: MouseKey, t: (key: I18nKey) => string): string => (k === 'Ctrl' || k === 'Alt' ? k : t(k));
 
 /**
- * The commands whose name or keys hold the query, by group. Names are compared as in the command palette's search
- * (any apostrophe finds ’); keys as they are written, since ' and ` are two different keys. Exported for checks.
+ * The commands whose name, earlier name or keys hold the query, by group. Names are compared as in the command
+ * palette's search (any apostrophe finds ’); keys as they are written, since ' and ` are two different keys. Exported
+ * for checks.
  */
 export function filterCommands(query: string, keymap: Record<string, string[]>, t: (key: I18nKey) => string) {
   const q = query.trim();
   const name = searchNorm(q);
   const key = q.toLowerCase();
+  // Earlier names are looked in only for a word: a single letter or sign is a key being searched for.
+  const word = /\p{L}{2}/u.test(q);
   return COMMAND_GROUPS.map((g) => ({
     group: g,
     commands: COMMANDS.filter((c) => {
       if (c.group !== g) return false;
       if (!q) return true;
       const keys = bindingsOf(c.id, keymap).map(comboLabel).join(' ').toLowerCase();
-      return searchNorm(t(c.label)).includes(name) || keys.includes(key);
+      return searchNorm(t(c.label)).includes(name) || (word && searchNorm(OLD_NAMES[c.id] ?? '').includes(name)) || keys.includes(key);
     }),
   })).filter((g) => g.commands.length > 0);
 }

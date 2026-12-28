@@ -51,7 +51,7 @@ export interface CommentsState {
   open: boolean;
   loading: boolean;
   sending: boolean;
-  /** Why the last load failed, as the main process said it (worded by workshopErrText when shown, AP-ui#1). */
+  /** Why the last load failed, as the main process said it (worded by workshopErrText when shown). */
   error: string | null;
   /**
    * With `error`: the load that failed asked for a later page («Показати ще»), so the comments loaded
@@ -60,7 +60,7 @@ export interface CommentsState {
   moreFailed?: boolean;
   /**
    * With `error`: a reload of the first page failed while comments loaded before were shown (the work
-   * opened again, signing in): they stay, and the error says they could not be refreshed (AP-ui#2).
+   * opened again, signing in): they stay, and the error says they could not be refreshed.
    */
   refreshFailed?: boolean;
 }
@@ -135,18 +135,18 @@ function knownText(raw: string, doing?: Doing): string | null {
  * A workshop error in the interface language. `raw` is what the main process said (rawErr): a token
  * of a refusal the app knows, WORKSHOP_HTTP_<status> for a failure told by its status, a lost
  * connection, or any other text, shown as it is. Without side effects, so a view words a kept error
- * each time it draws it, in the language (and for the account) of that moment (fix round 2e, AP-ui#1).
+ * each time it draws it, in the language (and for the account) of that moment.
  */
 export function workshopErrText(raw: string, doing?: Doing): string {
   const known = knownText(raw, doing);
   if (known !== null) return known;
-  // AP-ui#3: by kind, in the interface language (was the site's English, or "HTTP <status>").
+  // By kind, in the interface language, not in the site's English or as a bare "HTTP <status>".
   const http = /^WORKSHOP_HTTP_(\d{3})/.exec(raw);
   if (http) {
     const status = Number(http[1]);
     // A 403 to a login the site takes is not "sign in": WordPress refuses a guest with 401 (WORKSHOP_SIGNED_OUT),
     // so it is a signed-in user without the rights (a moderator's taken away) or the hosting's filter: "no
-    // rights", as for kw_forbidden (review of 2e). Without such a login: "sign in" (AP-ui#3).
+    // rights", as for kw_forbidden. Without such a login: "sign in".
     if (status === 403) return t(canAct() ? 'ws.forbidden' : 'ws.httpSignIn');
     return status === 404 ? t('ws.httpMissing') : t('ws.httpServer', { status });
   }
@@ -158,7 +158,7 @@ export function workshopErrText(raw: string, doing?: Doing): string {
 /**
  * Once, when a workshop request fails: a login that looked valid and was refused makes the app ask
  * for the account (the panel then turns to "sign in again"), and an error with no words of the app
- * for it goes to the console as the site or the network put it (AP-ui#3). Gives the raw text, which
+ * for it goes to the console as the site or the network put it. Gives the raw text, which
  * workshopErrText words.
  */
 function noteErr(e: unknown): string {
@@ -194,7 +194,7 @@ export async function loadItems(more = false): Promise<void> {
     useWorkshop.setState((x) => ({ items: more ? [...x.items, ...r.items] : r.items, page, pages: r.pages, loading: false }));
   } catch (e) {
     if (seq !== requestSeq) return;
-    // Kept as the main process said it; the panel words it when it draws it (AP-ui#1).
+    // Kept as the main process said it; the panel words it when it draws it.
     useWorkshop.setState({ loading: false, error: noteErr(e) });
   }
 }
@@ -399,9 +399,9 @@ export async function loadComments(itemId: number, more = false): Promise<void> 
     });
   } catch (e) {
     const now = useWorkshop.getState().comments;
-    // The reason is kept as the main process said it (AP-ui#1). The first page failing while comments
-    // loaded before are shown: they stay, "could not be refreshed" (AP-ui#2). Only comments posted here
-    // since a first load that never went through (no page loaded yet) are not a refresh (review of 2e).
+    // The reason is kept as the main process said it. The first page failing while comments
+    // loaded before are shown: they stay, "could not be refreshed". Only comments posted here
+    // since a first load that never went through (no page loaded yet) are not a refresh.
     if (now && now.itemId === itemId) useWorkshop.setState({ comments: { ...now, loading: false, error: noteErr(e), moreFailed: page > 1, refreshFailed: page === 1 && now.page > 0 && now.list.length > 0 } });
   }
 }

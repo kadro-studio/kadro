@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from 'react';
 import { formatNumber } from '../core/time';
 import { useLang, useT, type Lang } from '../i18n';
 import { Icon } from './Icon';
@@ -32,6 +32,7 @@ export function SliderField({
   onChange,
   defaultValue,
   keyframe,
+  softMin,
   softMax,
 }: {
   label: string;
@@ -39,10 +40,13 @@ export function SliderField({
   min: number;
   max: number;
   step?: number;
+  /** 's' (seconds) is shown in the interface language. */
   unit?: string;
   onChange: OnValue<number>;
   defaultValue?: number;
   keyframe?: KeyframeControl;
+  /** Slider range start; the number field may still go down to `min`. */
+  softMin?: number;
   /** Slider range end; the number field may still go up to `max`. */
   softMax?: number;
 }) {
@@ -100,9 +104,10 @@ export function SliderField({
   };
 
   // Filled part of the track: from the zero point for bipolar ranges, else from the start.
+  const lo = softMin ?? min;
   const hi = softMax ?? max;
-  const pct = (v: number) => `${(Math.min(1, Math.max(0, (v - min) / (hi - min || 1))) * 100).toFixed(2)}%`;
-  const origin = min < 0 && hi > 0 ? 0 : min;
+  const pct = (v: number) => `${(Math.min(1, Math.max(0, (v - lo) / (hi - lo || 1))) * 100).toFixed(2)}%`;
+  const origin = lo < 0 && hi > 0 ? 0 : lo;
   const fill = {
     '--fill-a': pct(Math.min(origin, value)),
     '--fill-b': pct(Math.max(origin, value)),
@@ -121,10 +126,10 @@ export function SliderField({
         <input
           ref={rangeEl}
           type="range"
-          min={min}
-          max={softMax ?? max}
+          min={lo}
+          max={hi}
           step={step}
-          value={Math.min(softMax ?? max, value)}
+          value={Math.min(hi, softMin === undefined ? value : Math.max(softMin, value))}
           style={fill}
           onPointerDown={(e) => void pointers.current.add(e.pointerId)}
           onKeyDown={(e) => void keys.current.add(e.code || e.key)}
@@ -189,7 +194,7 @@ export function SliderField({
               }
             }}
           />
-          {unit && <span className="unit">{unit}</span>}
+          {unit && <span className="unit">{unit === 's' ? t('common.sec') : unit}</span>}
         </span>
         {keyframe && <KeyframeButtons kf={keyframe} />}
       </div>
@@ -285,7 +290,22 @@ export function ColorField({ label, value, onChange }: { label: string; value: s
   );
 }
 
-export function TextField({ label, value, onChange, multiline, inline }: { inline?: boolean; label: string; value: string; onChange: OnValue<string>; multiline?: boolean }) {
+export function TextField({
+  label,
+  value,
+  onChange,
+  multiline,
+  inline,
+  inputRef,
+}: {
+  inline?: boolean;
+  label: string;
+  value: string;
+  onChange: OnValue<string>;
+  multiline?: boolean;
+  /** The field itself, for giving it the focus from outside. */
+  inputRef?: RefObject<HTMLInputElement | HTMLTextAreaElement | null>;
+}) {
   const [text, setText] = useState(value);
   const [focused, setFocused] = useState(false);
   // Typing in the multi-line field shows each change live (uncommitted); leaving the
@@ -309,9 +329,12 @@ export function TextField({ label, value, onChange, multiline, inline }: { inlin
       <label className="field-label" title={label}>{label}</label>
       {multiline ? (
         <textarea
+          ref={inputRef as Ref<HTMLTextAreaElement>}
           className="text-input"
           rows={3}
           {...common}
+          // Enter starts a new line here, so Esc is the key that leaves the field. The text stays: the blur commits it.
+          onKeyDown={(e) => e.key === 'Escape' && !e.nativeEvent.isComposing && e.currentTarget.blur()}
           onChange={(e) => {
             setText(e.target.value);
             live.current = true;
@@ -320,6 +343,7 @@ export function TextField({ label, value, onChange, multiline, inline }: { inlin
         />
       ) : (
         <input
+          ref={inputRef as Ref<HTMLInputElement>}
           className="text-input"
           {...common}
           onChange={(e) => setText(e.target.value)}
@@ -330,15 +354,42 @@ export function TextField({ label, value, onChange, multiline, inline }: { inlin
   );
 }
 
-export function Section({ id, title, children, actions }: { id: string; title: string; children: ReactNode; actions?: ReactNode }) {
+/**
+ * A folding section of the inspector. What the user opened or closed is stored and wins; until then `defaultOpen`
+ * decides, read once when the section is mounted. Each new `forceOpen` number opens the section without storing that.
+ */
+export function Section({
+  id,
+  title,
+  children,
+  actions,
+  defaultOpen = true,
+  forceOpen,
+}: {
+  id: string;
+  title: string;
+  children: ReactNode;
+  actions?: ReactNode;
+  defaultOpen?: boolean;
+  /** A counter: every new value (not 0) opens the section; the user can still close it. */
+  forceOpen?: number;
+}) {
   const storageKey = `vr.section.${id}`;
   const [open, setOpen] = useState(() => {
+    if (forceOpen) return true;
     try {
-      return localStorage.getItem(storageKey) !== '0';
+      const stored = localStorage.getItem(storageKey);
+      return stored === null ? defaultOpen : stored !== '0';
     } catch {
-      return true;
+      return defaultOpen;
     }
   });
+  // While rendering, not in an effect: the content is there when the parent's effects run (they focus a field in it).
+  const [forced, setForced] = useState(forceOpen);
+  if (forced !== forceOpen) {
+    setForced(forceOpen);
+    if (forceOpen) setOpen(true);
+  }
   const toggle = () => {
     setOpen(!open);
     try {
@@ -351,7 +402,20 @@ export function Section({ id, title, children, actions }: { id: string; title: s
     <section className={`insp-section ${open ? 'open' : ''}`}>
       <header onClick={toggle}>
         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
-        <span>{title}</span>
+        <span
+          role="button"
+          tabIndex={0}
+          aria-expanded={open}
+          onKeyDown={(e) => {
+            // Not Space: here, as on every other button, it plays and pauses (commands.ts).
+            if (e.key !== 'Enter') return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.repeat) toggle();
+          }}
+        >
+          {title}
+        </span>
         <span className="section-actions" onClick={(e) => e.stopPropagation()}>
           {actions}
         </span>

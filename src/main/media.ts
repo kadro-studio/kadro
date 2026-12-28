@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { ffmpegPath, ffprobePath, hwEncoders, run as runBase, tailLog, type RunOptions } from './ffmpeg';
+import { removeFfmpegCopy, writeFfmpegCopy } from './ffmpegCopy';
 import { applyPriority, cleanLoad, decoderThreadArgs, encoderThreadArgs } from './load';
 import { withJobSlot } from './jobSlots';
 import type { LoadPriority, LoadSpec } from '../shared/api';
@@ -14,7 +15,7 @@ import type { LoadPriority, LoadSpec } from '../shared/api';
 import { localInput } from './paths';
 import { renameRetrying, whileHeld } from './fsretry';
 import { CLOCK_CONTAINER, LATE_SOUND, pictureSeek, soundLead, soundSeek } from './timewarp';
-import { parseLoudnorm } from './loudness';
+import { filterLines, parseLoudnorm } from './loudness';
 import { smoothCopySpan, usableLength } from '../shared/smoothCopy';
 import { needsIndexedCopy, WEBM_CODECS } from '../shared/liveMedia';
 import {
@@ -588,7 +589,7 @@ export async function reverseRange(
   // length (a copy made before it was held is named by the file's end, and is not returned again).
   const out = await cachePath(file, `.rev${Math.round(from * 1000)}_${Math.round((span + hold) * 1000)}${withAudio ? 'a' : 'n'}.mp4`);
   if (exists(out)) return out;
-  // Not in a job slot (design-a-load.md 4.3): short, asked for from the timeline, no task id to cancel it by.
+  // Not in a job slot: a short job, asked for from the timeline, no task id to cancel it by.
   const gpu = (await hwEncoders()).includes('nvenc');
   const video = gpu
     ? ['-c:v', 'h264_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', '18', '-b:v', '0']
@@ -859,8 +860,9 @@ const RNNOISE_MODEL = 'std.rnnn';
  */
 export const RNNOISE_MISSING = 'KADRO_RNNOISE_MISSING';
 /**
- * Starts the message of the error denoise gives when none of its attempts at a neural copy came out proved clean
- * (neuralCopy): no copy is left then. Not the file's fault, and a later try may work.
+ * Starts the message of the error denoise gives when the neural method cannot be trusted with this sound, and no copy
+ * is left: none of its attempts came out proved clean (neuralCopy; a later try may work), or the sound changes its
+ * format midway (neuralAttempt). The file is not to blame, and the classic method can still clean it.
  */
 export const RNNOISE_UNRELIABLE = 'KADRO_RNNOISE_UNRELIABLE';
 
@@ -874,6 +876,13 @@ const RNNOISE_FIRST_END = 0.9;
  * not in this one) it is 1 copy in 256, told as an error.
  */
 const RNNOISE_TRIES = 8;
+/**
+ * The attempts (counted from 0) before which arnndn gets a fresh copy of ffmpeg.exe to run from (ffmpegCopy.ts). Attempts
+ * are not always independent: rarely, the bundled file gets into a state where its arnndn is stuck in every run, for
+ * hours, while copies of it with the same bytes work. Three stuck attempts in a row point to that. A second new copy
+ * serves the last two, as nothing says that the first one cannot get into the same state.
+ */
+const RNNOISE_FRESH_AT: readonly number[] = [3, 6];
 /** The canary (neuralAttempt): 4 s of noise after the sound; its last second but 0.1 s is measured. */
 const CANARY_LEN = 4 * ARNNDN_RATE;
 const CANARY_FROM = 3 * ARNNDN_RATE;
@@ -887,6 +896,27 @@ function rnnoiseDir(): string {
 }
 
 /**
+ * The sample count in astats' own report, from the log of samplesAt48k; NaN when there is none. The log also holds the
+ * file's tags, which can say anything: only astats' lines are read, the last one is the report, and none counts that is
+ * far above the probed `duration` (0: not known), unless there is no other. There is much room, as that can be a wrong
+ * guess: a raw AAC file of five minutes, loud at its start and then silent, is probed as 11 s, and one of two hours as
+ * two and a half minutes. When every count is above it, the last line is still the one ffmpeg wrote.
+ * A sound whose format changes midway has a report for each part, as ffmpeg then starts its filters anew: no count is
+ * then the whole sound's. The longest is taken when the last is shorter than the file; whether the parts it leaves out
+ * are too much to lose is told against the decoded sound (neuralAttempt).
+ */
+function reportedSamples(log: string, duration: number): number {
+  const most = duration > 0 ? (duration * 10 + 3600) * ARNNDN_RATE : Infinity;
+  const all = filterLines(log, 'astats')
+    .map((l) => Number(/^Number of samples:\s*(\d+)/.exec(l.rest)?.[1]))
+    .filter((n) => n > 0);
+  const near = all.filter((n) => n <= most);
+  const counts = near.length ? near : all.slice(-1);
+  const last = counts.at(-1) ?? NaN;
+  return last >= duration * 0.9 * ARNNDN_RATE ? last : counts.reduce((a, b) => Math.max(a, b), last);
+}
+
+/**
  * Samples of a file's first sound stream after `lead`, at 48 kHz, read as the copy reads it (a decode-only pass: quick
  * for a short file, but it reads the whole sound, so it reports its progress as the first RNNOISE_COUNT_SHARE of the bar).
  */
@@ -897,7 +927,7 @@ async function samplesAt48k(run: ReturnType<typeof runWith>, file: string, lead:
     ['-hide_banner', '-nostats', ...soundSeek(file, 0), '-i', file, '-map', '0:a:0', '-af', af, '-progress', 'pipe:1', '-f', 'null', '-'],
     { onStdout: progressReader(duration, onProgress, 0, RNNOISE_COUNT_SHARE), signal },
   );
-  const n = Number(/Number of samples:\s*(\d+)/.exec(r.stderr)?.[1]);
+  const n = reportedSamples(r.stderr, duration);
   if (r.code !== 0 || !(n > 0)) throw new Error(tailLog(r.stderr) || 'Noise reduction: the sound could not be read');
   // The pass is done, however little of it was reported (a short file is read before ffmpeg's second report).
   onProgress(RNNOISE_COUNT_SHARE);
@@ -1079,7 +1109,7 @@ interface NeuralJob {
  * When those bytes happen to read as NaN or Inf, the network's state turns NaN and stays NaN to the end of the stream:
  * every band gain is then 1 and the sound passes uncleaned from some 10 ms frame on, to the last sample, in that
  * channel. It happens at random, about once in 80 runs of this command (half the runs of others), under load or not,
- * and no option, lead or filter around arnndn prevents it (B3 design note, 2026-12-24). So each attempt carries its
+ * and no option, lead or filter around arnndn prevents it. So each attempt carries its
  * own proof. Three ffmpeg run at once, joined through this process:
  *  1. decodes the sound as the single command did (the lead, the silence first, the 10 ms after) to 48 kHz floats;
  *  2. runs arnndn and nothing else, the same for every kind of file. It is handed the sound, zeros up to a whole
@@ -1088,8 +1118,9 @@ interface NeuralJob {
  * A state that turned NaN cannot turn back, so a network that still worked on the canary worked on all the sound
  * before it. The cleaned sound is the single command's, sample for sample, and the file is the same bytes (but for
  * two packet times of a Vorbis source and a WebM's own random id).
+ * `cleanerPath` is the ffmpeg that runs arnndn (2): the bundled one, or a fresh copy of it (neuralCopy).
  */
-function neuralAttempt(job: NeuralJob, onPart: (part: number) => void): Promise<boolean> {
+function neuralAttempt(job: NeuralJob, cleanerPath: string, onPart: (part: number) => void): Promise<boolean> {
   return new Promise<boolean>((resolve, reject) => {
     if (job.signal?.aborted) {
       reject(new Error('Cancelled'));
@@ -1154,8 +1185,8 @@ function neuralAttempt(job: NeuralJob, onPart: (part: number) => void): Promise<
       resolve(canaryDistance(floats, channels, mix).every((d) => d > CANARY_STUCK_DB));
     };
     try {
-      for (const [args, cwd] of [[decode, undefined], [clean, job.models], [encode, undefined]] as const) {
-        const p = spawn(ffmpegPath(), [...args], { windowsHide: true, cwd, stdio: [stages.length ? 'pipe' : 'ignore', stages.length < 2 ? 'pipe' : 'ignore', 'pipe'] });
+      for (const [program, args, cwd] of [[ffmpegPath(), decode, undefined], [cleanerPath, clean, job.models], [ffmpegPath(), encode, undefined]] as const) {
+        const p = spawn(program, [...args], { windowsHide: true, cwd, stdio: [stages.length ? 'pipe' : 'ignore', stages.length < 2 ? 'pipe' : 'ignore', 'pipe'] });
         applyPriority(p, job.priority);
         stages.push(p);
       }
@@ -1232,13 +1263,23 @@ function neuralAttempt(job: NeuralJob, onPart: (part: number) => void): Promise<
         fail(new Error(tailLog(logs[0]) || 'Noise reduction: the sound could not be read'));
         return;
       }
-      const have = fed / (4 * channels);
-      padded = Math.ceil(Math.max(have, ARNNDN_CUT + samples) / ARNNDN_FRAME) * ARNNDN_FRAME;
-      const c = rnnoiseCanary();
-      const all = new Float32Array(c.length * channels);
-      for (let i = 0; i < c.length; i++) for (let ch = 0; ch < channels; ch++) all[i * channels + ch] = c[i];
-      cleaner.stdin!.write(Buffer.alloc((padded - have) * 4 * channels));
-      cleaner.stdin!.end(Buffer.from(all.buffer));
+      // An error thrown here would leave the attempt (nothing else catches it) and never end it.
+      try {
+        const have = fed / (4 * channels);
+        // The zeros only round the sound up: a count more than a second past what was decoded is not this sound's.
+        if (ARNNDN_CUT + samples - have > ARNNDN_RATE) throw new Error('Noise reduction: the sound could not be read');
+        // A count more than a second short is one part's of a sound that changes its format midway (reportedSamples): the
+        // copy would go silent where that part's length ends. Refused; the classic method keeps such a sound whole.
+        if (have - ARNNDN_CUT - samples > ARNNDN_RATE) throw new Error(`${RNNOISE_UNRELIABLE}: the sound changes its format midway`);
+        padded = Math.ceil(Math.max(have, ARNNDN_CUT + samples) / ARNNDN_FRAME) * ARNNDN_FRAME;
+        const c = rnnoiseCanary();
+        const all = new Float32Array(c.length * channels);
+        for (let i = 0; i < c.length; i++) for (let ch = 0; ch < channels; ch++) all[i * channels + ch] = c[i];
+        cleaner.stdin!.write(Buffer.alloc((padded - have) * 4 * channels));
+        cleaner.stdin!.end(Buffer.from(all.buffer));
+      } catch (e) {
+        fail(e as Error);
+      }
     });
     // 2 → 3: the samples from ARNNDN_CUT on, `samples` of them, go to the encoder; the canary's are kept for the test.
     let reported = 0;
@@ -1271,29 +1312,108 @@ function neuralAttempt(job: NeuralJob, onPart: (part: number) => void): Promise<
  * The neural copy of `job.file` at `out`: attempts (neuralAttempt) until one is proved clean, which alone is renamed
  * into the cache. A faulty attempt's file is deleted; after RNNOISE_TRIES of them the call fails with RNNOISE_UNRELIABLE
  * and leaves nothing. The bar goes on from where it stands in every attempt, and never back.
+ * From the fourth attempt on arnndn runs from a fresh copy of ffmpeg.exe (RNNOISE_FRESH_AT), which is deleted when the
+ * call ends. Where that copy cannot be written, or an attempt from it fails (a PC may forbid programs in the temp
+ * folder), the bundled file makes that attempt and those up to the next copy: the copy can help, but never fail the call.
  */
 async function neuralCopy(job: NeuralJob, out: string, onProgress: (p: number) => void): Promise<void> {
   const drop = (): Promise<void> => whileHeld(() => fs.promises.unlink(job.tmp)).catch(() => undefined);
+  /** The path of the fresh copy of ffmpeg.exe in use; null while the bundled one runs arnndn. */
+  let fresh: string | null = null;
+  const dropFresh = async (): Promise<void> => {
+    if (fresh) await removeFfmpegCopy(fresh);
+    fresh = null;
+  };
   let from = RNNOISE_COUNT_SHARE;
-  for (let attempt = 0; attempt < RNNOISE_TRIES; attempt++) {
-    const span = attempt === 0 ? RNNOISE_FIRST_END - from : (1 - from) / 2;
-    let clean: boolean;
+  let bar = from;
+  // An attempt made again with the bundled file starts over: the bar waits where it stands.
+  const report = (p: number): void => {
+    bar = Math.max(bar, p);
+    onProgress(bar);
+  };
+  const make = async (cleanerPath: string, span: number): Promise<boolean> => {
     try {
-      clean = await neuralAttempt(job, (part) => onProgress(from + span * part));
+      return await neuralAttempt(job, cleanerPath, (part) => report(from + span * part));
     } catch (e) {
       await drop();
       throw e;
     }
-    if (clean) {
-      if (!exists(job.tmp)) throw new Error('Noise reduction failed');
-      await renameRetrying(job.tmp, out);
-      return;
+  };
+  try {
+    for (let attempt = 0; attempt < RNNOISE_TRIES; attempt++) {
+      const span = attempt === 0 ? RNNOISE_FIRST_END - from : (1 - from) / 2;
+      if (RNNOISE_FRESH_AT.includes(attempt)) {
+        await dropFresh();
+        // Cancelled while it is written: none is given, and the attempt then ends the call before it starts anything.
+        fresh = await writeFfmpegCopy(job.signal);
+      }
+      let clean: boolean;
+      try {
+        clean = await make(fresh ?? ffmpegPath(), span);
+      } catch (e) {
+        if (!fresh || job.signal?.aborted) throw e;
+        await dropFresh();
+        clean = await make(ffmpegPath(), span);
+      }
+      if (clean) {
+        if (!exists(job.tmp)) throw new Error('Noise reduction failed');
+        await renameRetrying(job.tmp, out);
+        return;
+      }
+      await drop();
+      from += span;
+      report(from);
     }
-    await drop();
-    from += span;
-    onProgress(from);
+  } finally {
+    await dropFresh();
   }
   throw new Error(`${RNNOISE_UNRELIABLE}: the neural clean-up could not be verified in ${RNNOISE_TRIES} attempts`);
+}
+
+/** A cleaned copy being made: what stops it, who waits for it (each with its own progress), and where its bar stands. */
+interface DenoiseJob {
+  done: Promise<string>;
+  stop: AbortController;
+  callers: Set<(p: number) => void>;
+  progress: number | null;
+}
+/** Cleaned copies being made, by their file: a second request for one joins the job making it (two would write one part file). */
+const denoiseJobs = new Map<string, DenoiseJob>();
+
+/** Starts the one job that makes `out` (in this call); `make` gets the job's own stop signal and progress. */
+function startDenoise(out: string, make: (report: (p: number) => void, stop: AbortSignal) => Promise<string>, signal?: AbortSignal): DenoiseJob {
+  const stop = new AbortController();
+  if (signal?.aborted) stop.abort();
+  const callers: DenoiseJob['callers'] = new Set();
+  const report = (p: number): void => {
+    job.progress = p;
+    for (const hear of callers) hear(p);
+  };
+  const job: DenoiseJob = { done: Promise.resolve(out), stop, callers, progress: null };
+  job.done = make(report, stop.signal).finally(() => denoiseJobs.delete(out));
+  denoiseJobs.set(out, job);
+  return job;
+}
+
+/**
+ * Waits for `job` as one of its callers and hears its progress, from where it stands. A caller that cancels while
+ * others wait is told so at once and the job goes on; the last one stops it, and its call ends when the job has ended.
+ */
+function joinDenoise(job: DenoiseJob, onProgress: (p: number) => void, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // One of its own for each call: two calls may pass the same function.
+    const hear = (p: number): void => onProgress(p);
+    const leave = (): void => {
+      job.callers.delete(hear);
+      if (job.callers.size) reject(new Error('Cancelled'));
+      else job.stop.abort();
+    };
+    job.callers.add(hear);
+    job.done.then(resolve, reject).finally(() => signal?.removeEventListener('abort', leave));
+    if (signal?.aborted) return leave();
+    signal?.addEventListener('abort', leave, { once: true });
+    if (job.progress !== null) onProgress(job.progress);
+  });
 }
 
 /**
@@ -1309,7 +1429,8 @@ async function neuralCopy(job: NeuralJob, out: string, onProgress: (p: number) =
  * used again. The neural method (RNNoise) gets copies of its own ('.rnn<nr>-std.<ext>'): the sound is cleaned by
  * arnndn with the bundled model, cut to its own length (arnndn rounds up to whole frames) and kept in place (the
  * silence put first goes with arnndn's delay), and only a copy proved clean is kept (neuralCopy).
- * Aborting `signal` stops ffmpeg: the call then fails and leaves no file.
+ * Aborting `signal` stops ffmpeg: the call then fails and leaves no file. Requests for the same copy at the same time
+ * share one job, with the first one's `load`; it is stopped when all of them are aborted (joinDenoise).
  */
 export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p: number) => void, signal?: AbortSignal, load?: LoadSpec): Promise<string> {
   localInput(file);
@@ -1337,18 +1458,26 @@ export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p
   const quickTime = /(^|,)mov(,|$)/.test(info.container);
   const ext = !video ? '.m4a' : alphaWebm ? '.webm' : MP4_VIDEO.has(info.videoCodec ?? '') ? '.mp4' : quickTime ? '.mov' : '.mkv';
   const out = await cachePath(file, neural ? `.rnn${nr}-${path.parse(RNNOISE_MODEL).name}${ext}` : `.dn${nr}${opts.voice ? 'v' : ''}s${ext}`);
-  if (exists(out)) return out;
+  // Nothing is awaited between the last look at the copy and the start of its job: no other request gets in between.
+  for (;;) {
+    if (exists(out)) return out;
+    const running = denoiseJobs.get(out);
+    if (!running) break;
+    if (!running.stop.signal.aborted) return joinDenoise(running, onProgress, signal);
+    // Stopped, and still removing its part file: this request makes the copy after it.
+    await running.done.catch(() => undefined);
+  }
   const models = neural ? rnnoiseDir() : null;
   if (models && !exists(path.join(models, RNNOISE_MODEL))) throw new Error(`${RNNOISE_MISSING}: ${path.join(models, RNNOISE_MODEL)}`);
   // Waits for its turn (Settings → Performance); Cancel takes it out of the queue.
-  return withJobSlot(async () => {
+  const make = (report: (p: number) => void, stop: AbortSignal): Promise<string> => withJobSlot(async () => {
     const tmp = `${out}.part${ext}`;
     if (models) {
       // The neural method: the sound's length first (the first tenth of the bar), then the copy, attempt by attempt.
-      const samples = await samplesAt48k(run, file, filters[0], info.duration, onProgress, signal);
+      const samples = await samplesAt48k(run, file, filters[0], info.duration, report, stop);
       const mix = (1 - 10 ** (-nr / 20)).toFixed(4);
-      await neuralCopy({ file, tmp, lead: filters[0], samples, mix, video, ext, models, priority, signal }, out, onProgress);
-      onProgress(1);
+      await neuralCopy({ file, tmp, lead: filters[0], samples, mix, video, ext, models, priority, signal: stop }, out, report);
+      report(1);
       return out;
     }
     // The sound comes from an input of its own, opened as the export opens a clip's sound: next to a copied
@@ -1360,11 +1489,12 @@ export async function denoise(file: string, opts: DenoiseOptions, onProgress: (p
     if (ext !== '.mkv' && ext !== '.webm') args.push('-movflags', '+faststart');
     args.push('-progress', 'pipe:1', '-nostats', tmp);
     // A stopped ffmpeg closes with code null: finishOutput then deletes the part file and throws.
-    const r = await run(ffmpegPath(), args, { onStdout: progressReader(info.duration, onProgress), signal });
+    const r = await run(ffmpegPath(), args, { onStdout: progressReader(info.duration, report), signal: stop });
     await finishOutput(tmp, out, r, 'Noise reduction');
-    onProgress(1);
+    report(1);
     return out;
-  }, { signal, front: true });
+  }, { signal: stop, front: true });
+  return joinDenoise(startDenoise(out, make, signal), onProgress, signal);
 }
 
 /**

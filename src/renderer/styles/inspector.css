@@ -1,0 +1,40 @@
+/* The inspector in Simple mode: the line that opens the rarely used sections, and what stands under it. */
+
+/* It reads as one more section header (.insp-section > header in styles.css), but it is a button and names what it
+   holds: in a narrow panel the names take a second line and the line grows. */
+.insp-more {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px 6px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: left;
+  white-space: normal;
+}
+.insp-more:hover,
+.insp-more[aria-expanded='true'] {
+  color: var(--text);
+}
+/* The panel cuts what stands outside it, and this button is as wide as the panel. */
+.insp-more:focus-visible {
+  outline-offset: -2px;
+}
+.insp-more > svg {
+  color: var(--text-dim);
+  flex: none;
+}
+.insp-more > span {
+  min-width: 0;
+}
+/* Opening "More" scrolls to its last line, the link: with the gap under it, so that the panel's edge does not cut it. */
+.simple-more {
+  scroll-margin-block: 14px;
+}

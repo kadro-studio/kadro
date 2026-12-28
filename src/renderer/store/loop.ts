@@ -1,4 +1,4 @@
-// The seamless loop command (batch B, B2): asks for the overlap, then makes the loop (core/loop.ts) as one undo step.
+// The seamless loop command: asks for the overlap, then makes the loop (core/loop.ts) as one undo step.
 import { applyLoop, loopLimits, loopProblem, parseSeconds, type LoopResult } from '../core/loop';
 import type { Project } from '../core/types';
 import { t } from '../i18n';

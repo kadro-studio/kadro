@@ -1,0 +1,124 @@
+/* The export window: its cards and its result. */
+
+/* In a low window the export window takes more of the height and everything in it stands closer: with the answer of the
+   check (up to two findings), or with the result of an export, it still fits without scrolling. */
+@media (max-height: 700px) {
+  .modal:has(> .modal-body > .field > .export-cards) {
+    max-height: calc(100vh - 24px);
+  }
+  .modal .modal-body:has(> .field > .export-cards) {
+    gap: 8px;
+    padding-block: 8px;
+  }
+  .modal-body:has(> .field > .export-cards) > .export-result {
+    gap: 8px;
+  }
+  .modal-body:has(> .field > .export-cards) .success-box {
+    padding-block: 8px;
+  }
+}
+
+/* The cards of Simple mode, two in a row; the project's own card, when there is one, takes a whole row under them. */
+.export-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 3px;
+}
+/* Flat, with a thin border; the accent only marks the chosen card. The last column always has room for the check mark,
+   so the words stay where they are when a card is chosen. */
+.export-card {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: calc(4px * var(--r));
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: left;
+}
+.export-card:nth-child(5) {
+  grid-column: 1 / -1;
+}
+.export-card:hover:not(:disabled, .active) {
+  background: var(--panel-3);
+  border-color: var(--border-hover);
+}
+.export-card.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+}
+.export-card:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.export-card > svg {
+  color: var(--text-dim);
+}
+.export-card.active > svg {
+  color: var(--accent);
+}
+.export-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.export-card-text > strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.export-card-text > span {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+/* What is chosen when it is none of the cards. */
+.export-other {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+/* "More settings" and the way back: a quiet line, not one more thing in the accent colour. */
+.export-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  flex: none;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.export-more:hover:not(:disabled) {
+  color: var(--text);
+}
+.export-more:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* The result: its box, the warnings and the reminder come into view together. */
+.export-result {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: none;
+  scroll-margin-block: 12px;
+}
+/* The project is not saved yet: the line may wrap, the button keeps its words on one line. */
+.save-reminder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-dim);
+}
+.save-reminder > span {
+  flex: 1;
+  min-width: 0;
+}

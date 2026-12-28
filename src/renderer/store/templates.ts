@@ -348,7 +348,7 @@ export async function fillSlot(slotId: string, path: string): Promise<boolean> {
   try {
     f = await fileToEdit(path);
   } catch (e) {
-    // Why in a few words; ffprobe's lines to the console (AP-beat#3, round 2e).
+    // Why in a few words; ffprobe's lines to the console.
     const name = path.split(/[\\/]/).pop() ?? path;
     toast(t('toast.importFailed', { name, err: readFailReason(e, `could not import ${name}`) }), 'error');
     return false;

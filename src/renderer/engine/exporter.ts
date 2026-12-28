@@ -383,7 +383,7 @@ async function soundRead(path: string, at: number): Promise<ReadProblem | 'reads
  * one of them ("[1:a] … matches no streams": a file put in place of the music that has none), it
  * names only its input: the file that has no sound now (api.probe) is the one. A file that is there
  * but does not decode (music overwritten with other bytes: ffmpeg says only "Error setting option
- * time_base to value 1/0"), it does not name at all (AP-beat#2, round 2e): the first whose sound
+ * time_base to value 1/0"), it does not name at all: the first whose sound
  * does not read now (soundRead), those the app already failed to read (knownProblem) read first;
  * only when the encoder said it (`byEncoder`: a picture's or the GPU's failure is about no sound
  * file, nor is an encoder that could not be started). Asked only once an export has failed. A path
@@ -410,7 +410,7 @@ async function soundFailure(message: string, audio: AudioSegment[], media: Media
   if (!byEncoder || /\bspawn\b/i.test(message)) return null;
   // What the app knew of a file counts only when its read now tells nothing (ffmpeg not started, no answer): an old
   // failure (the file put right since, or locked for a while) or one about no read (its preview's encoder) never names
-  // a file that reads, nor hides the one that does not (round 2e review). One read per file at most.
+  // a file that reads, nor hides the one that does not. One read per file at most.
   const known = new Map<string, ReadProblem>();
   for (const p of paths) {
     const m = mediaOf(p);
@@ -1082,7 +1082,7 @@ const STILL_JUMP = 2;
 
 /**
  * Small stills of the project at timeline times, drawn by the export's own code (decoders, compositor, fonts, LUTs;
- * no motion blur), for the pre-export check (batch B, B1b). Each group is read in order; `each` gets a still's rgba
+ * no motion blur), for the pre-export check. Each group is read in order; `each` gets a still's rgba
  * pixels (rows bottom-up), and whether a clip in it only holds its last picture because the reading of its file broke
  * off (`onStop` is told each of those files at the end), and returns true to skip the rest of its group. A step back, or ahead by more than
  * STILL_JUMP, reopens the decoders at the new time (one seek each). `end`: where the export will end; a clip needs no

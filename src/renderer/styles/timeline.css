@@ -1,0 +1,18 @@
+/* The timeline toolbar and its menu in Simple mode. */
+
+/* It has fewer buttons than the full toolbar, so it has room for the words in a smaller window: a container name of
+   its own keeps the limits of the full toolbar (styles.css) away from it. */
+.tl-toolbar.is-simple {
+  container-name: tlsimple;
+}
+/* With all five words the widest language needs about 846 px, and 30 px more while a trim tool shows its button.
+   Below that Split and Delete keep their words (at most about 680 px in all), and the other buttons become icons. */
+@container tlsimple (width < 890px) {
+  .tl-toolbar .icon-btn.labelled:not(.keep-label) .btn-label {
+    display: none;
+  }
+  .tl-toolbar .icon-btn.labelled:not(.keep-label) {
+    width: 28px;
+    padding: 0;
+  }
+}

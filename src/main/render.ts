@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ffmpegPath, hwEncoders, run, tailLog } from './ffmpeg';
+import { FFMPEG_COPY_FOLDER } from './ffmpegCopy';
 import { leadingSilence, meterFilter, parseMeter, SILENCE_FILTER, silenceLines } from './loudness';
 import { localInput } from './paths';
 import { applyPriority, cleanLoad, decoderThreadArgs, encoderThreadArgs, graphThreadArgs, shiftCpuUsed, shiftPreset } from './load';
@@ -76,7 +77,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * Removes temp files that Kadro processes left behind: quit or killed during an
  * export, crashed, power lost. A file of a process that still runs (another
  * window, a test instance) is kept unless it is more than a day old. Never
- * throws; reads only names that tempFile writes.
+ * throws; reads only names that tempFile writes, and the folders of
+ * ffmpegCopy.ts (a copy of ffmpeg.exe left by the neural noise clean-up).
  */
 export async function sweepTemps(): Promise<void> {
   const dir = os.tmpdir();
@@ -87,15 +89,17 @@ export async function sweepTemps(): Promise<void> {
     return;
   }
   for (const name of names) {
-    const m = TEMP_NAME.exec(name);
+    const folder = FFMPEG_COPY_FOLDER.exec(name);
+    const m = folder ?? TEMP_NAME.exec(name);
     if (!m) continue;
     const file = path.join(dir, name);
     if (liveTemps.has(file)) continue;
     try {
       const st = await fs.promises.lstat(file);
-      if (!st.isFile()) continue;
+      if (folder ? !st.isDirectory() : !st.isFile()) continue;
       if (processAlive(Number(m[1])) && Date.now() - st.mtimeMs <= DAY_MS) continue;
-      await fs.promises.unlink(file);
+      if (folder) await fs.promises.rm(file, { recursive: true });
+      else await fs.promises.unlink(file);
     } catch {
       // gone meanwhile, or still in use
     }
@@ -309,7 +313,7 @@ export function decoderOpen(spec: DecoderSpec): string {
  * its first frame (a codec ffmpeg cannot read, a damaged file) rejects with ffmpeg's message
  * instead, so the export fails rather than leave the layer out without a word. One that stopped after
  * its first frame rejects with DECODER_BROKE or DECODER_SHORT, or the clip would stand still on its last
- * picture in an export that looks finished (S14). A picture that only ends a little before the clip does
+ * picture in an export that looks finished. A picture that only ends a little before the clip does
  * (shared/smoothCopy.ts usableLength) is no failure: null, and the last picture is held.
  */
 export async function decoderRead(id: string): Promise<Buffer | null> {
@@ -425,8 +429,8 @@ export const MIX_LIMITS = {
   /** Volume keys written as a chain of if(), one level each (ffmpeg refuses the chain from 99 keys on); more are written as a tree. */
   chainKeys: 64,
   /**
-   * Bytes that stay free on the drive of the temp folder (most often the system's) while the groups' WAVs are there:
-   * a round of groups that would leave less is refused before any of it is written (mixGroups).
+   * Bytes that stay free on the drive of the temp folder (most often the system's) while the export's WAVs are there:
+   * curved clips or a round of groups that would leave less are refused before any of it is written (needTempRoom).
    */
   tempSpare: 50_000_000,
 };
@@ -583,7 +587,7 @@ export function audioGraph(segments: MixSegment[], firstInput: number, total: nu
       // frame (2048 samples) reached the AAC and MP3 encoders: the rest became a gap in the MP4's
       // timestamps, or was lost in an MP3, so anything that reads the samples in order (players,
       // Kadro's own import) heard the clip that much early, and the sound track ended before the
-      // picture (AC2-media#1). With no sound at all in the clip's range (the file's sound ends
+      // picture. With no sound at all in the clip's range (the file's sound ends
       // earlier or starts later, the file is shorter), apad carried on from those for ever, and an
       // MP4/HEVC export never ended. Every frame without a usable timestamp (the padding, and apad's
       // frames after it when no sound came) gets its sample count, which is where it is in the
@@ -736,9 +740,14 @@ function buildArgs(spec: ExportSpec, hwAvailable: HwEncoder[]): { args: string[]
  * The export's sound segments as the mix reads them: where the sound of each file read without a curve starts (late),
  * and the sound of each clip on a speed curve laid out first into a WAV of its own (listed in `temps`; the caller
  * removes them). Such a clip whose file broke off is listed in `cuts`: it has no sound from there on. Throws
- * 'cancelled' once `signal` is aborted.
+ * 'cancelled' once `signal` is aborted, and tempFull, before anything is written, when the temp folder has no room for
+ * the curved clips' WAVs.
  */
 async function mixSegments(segments: AudioSegment[], temps: string[], cuts: SoundCut[], signal: AbortSignal, priority?: LoadPriority): Promise<MixSegment[]> {
+  // Each curved clip's WAV is as long as the clip, however short its file, and all of them are there at once. The
+  // lengths come from the project file: one of 10,000,000 s (a hand-made or damaged file) would write 3.8 TB, until
+  // the drive is full. A length that is no number adds nothing to the sum; renderWarped refuses such a clip.
+  needTempRoom(segments.reduce((sum, seg) => sum + (usableWarp(seg.warp).length ? Math.max(0, seg.duration * WAV_BYTES || 0) : 0), 0));
   // Where the sound of each file read without a curve starts.
   const plain = segments.filter((seg) => usableWarp(seg.warp).length === 0).map((seg) => seg.path);
   const leads = await soundLeads(plain);
@@ -779,8 +788,8 @@ async function mixSegments(segments: AudioSegment[], temps: string[], cuts: Soun
 /** KADRO_SOUND_GONE|<path>: the sound of a clip on a speed curve broke off and its file is no longer there (mixSegments). */
 const SOUND_GONE = 'KADRO_SOUND_GONE';
 
-/** Bytes a second of a group's WAV takes: 48 kHz, two channels, four bytes a sample. */
-const GROUP_BYTES = 48000 * 2 * 4;
+/** Bytes a second of a curved clip's or a group's WAV takes: 48 kHz, two channels, four bytes a sample. */
+const WAV_BYTES = 48000 * 2 * 4;
 
 /** Free bytes on the drive of the temp folder; null where the system does not tell. */
 function tempFree(): number | null {
@@ -796,7 +805,8 @@ function tempFree(): number | null {
  * The errors of an export (or of the check before it) whose sound could not be put into the temp folder: the sound of a
  * clip on a speed curve (mixSegments), and what a long mix writes there (fitArgs, mixGroups). Each message is a code and
  * its facts with "|" between them, a character no Windows path holds:
- *   KADRO_TEMP_NO_SPACE|<folder>|<MB needed>|<MB free>   refused before a round of groups is started (mixGroups)
+ *   KADRO_TEMP_NO_SPACE|<folder>|<MB needed>|<MB free>   refused before the curved clips are laid out or a round of
+ *                                                        groups is started (needTempRoom)
  *   KADRO_TEMP_UNWRITABLE|<folder>|<reason>              a file could not be opened or written on; the reason, in
  *                                                        ffmpeg's or the system's words, is for the console only
  * renderer/core/readProblem.ts codedFailure reads them and says them in the user's language. ffmpeg's own lines about
@@ -808,6 +818,17 @@ const TEMP_NO_SPACE = 'KADRO_TEMP_NO_SPACE';
 const TEMP_UNWRITABLE = 'KADRO_TEMP_UNWRITABLE';
 const tempFull = (needMb: number, freeMb: number): Error => new Error([TEMP_NO_SPACE, os.tmpdir(), needMb, freeMb].join('|'));
 const tempFailure = (reason: string): Error => new Error([TEMP_UNWRITABLE, os.tmpdir(), reason].join('|'));
+
+/**
+ * Throws tempFull when `bytes` more in the temp folder would leave less than MIX_LIMITS.tempSpare free there. Where the
+ * system does not tell what is free, nothing is refused.
+ */
+function needTempRoom(bytes: number): void {
+  const free = bytes > 0 ? tempFree() : null;
+  if (free === null || bytes + MIX_LIMITS.tempSpare <= free) return;
+  // The page reads the figure as digits alone: past MAX_SAFE_INTEGER it could be printed as "3.8e+299" or "Infinity".
+  throw tempFull(Math.min(Number.MAX_SAFE_INTEGER, Math.ceil((bytes + MIX_LIMITS.tempSpare) / 1e6)), Math.floor(free / 1e6));
+}
 
 /** ffmpeg's words for the system's errors that a temp file fails with. */
 const ERRNO_WORDS: Record<string, string> = { ENOSPC: 'No space left on device', EACCES: 'Permission denied', EPERM: 'Operation not permitted', ENOENT: 'No such file or directory' };
@@ -911,14 +932,11 @@ async function mixGroups(list: MixSegment[], total: number, temps: string[], sig
   let most = 0;
   for (const g of round) {
     if (!('members' in g)) continue;
-    held += g.length * GROUP_BYTES;
+    held += g.length * WAV_BYTES;
     most = Math.max(most, held);
     for (const seg of g.members) if (temps.includes(seg.path)) held -= fileState(seg.path)?.size ?? 0;
   }
-  const free = most > 0 ? tempFree() : null;
-  if (free !== null && most + MIX_LIMITS.tempSpare > free) {
-    throw tempFull(Math.ceil((most + MIX_LIMITS.tempSpare) / 1e6), Math.floor(free / 1e6));
-  }
+  needTempRoom(most);
   const out: MixSegment[] = [];
   for (const g of round) {
     if (!('members' in g)) {
@@ -1007,7 +1025,7 @@ const segmentNumbers = (seg: AudioSegment): unknown[] => [seg.sourceIn, seg.sour
 const COUNTED_PTS = "asetpts='if(gte(PTS,0),PTS,round(N/SR/TB))'";
 
 /**
- * The pre-export check's sound pass (batch B, B1b): the export's own mix (mixSegments + audioGraph, as exportStart
+ * The pre-export check's sound pass: the export's own mix (mixSegments + audioGraph, as exportStart
  * builds it) through silencedetect and a loudness meter into ffmpeg's null output. Nothing is written but temp files:
  * the WAVs of curved clips, and for a long mix what the export writes for it too (fitArgs: the graph file, the groups'
  * WAVs and graph files), all removed at the end. Aborting `signal` kills ffmpeg and throws 'cancelled'.
@@ -1234,6 +1252,8 @@ export async function exportFinish(id: string): Promise<ExportResult> {
   job.proc.stdin?.end();
   const code = await job.exited;
   jobs.delete(id);
+  // The finished file is named before the count: the message of the count stays the last one of an export.
+  if (code === 0 && !job.failed && job.kind === 'export') exportDone(job.spec.outPath);
   exportJobsChanged();
   if (code === 0 && !job.failed) return { ok: true, encoder: job.encoder, ...(job.soundCuts ? { soundCuts: job.soundCuts } : {}) };
   // ffmpeg failed at the end, where a sound-only export learns of any failure (and an MP4 of a disk
@@ -1309,4 +1329,18 @@ function exportJobsChanged(): void {
   exportJobsListener?.(n);
   const port = (process as unknown as { parentPort?: { postMessage?: (m: unknown) => void } }).parentPort;
   if (typeof port?.postMessage === 'function') port.postMessage({ type: 'exportJobs', count: n });
+}
+
+let exportDoneListener: ((outPath: string) => void) | null = null;
+/**
+ * Calls `cb` with the path of each export that ended well here (main/index.ts: the only files "Play" opens).
+ * A media worker also posts it to the main process as { type: 'exportDone', path }.
+ */
+export function onExportDone(cb: ((outPath: string) => void) | null): void {
+  exportDoneListener = cb;
+}
+function exportDone(outPath: string): void {
+  exportDoneListener?.(outPath);
+  const port = (process as unknown as { parentPort?: { postMessage?: (m: unknown) => void } }).parentPort;
+  if (typeof port?.postMessage === 'function') port.postMessage({ type: 'exportDone', path: outPath });
 }

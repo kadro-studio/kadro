@@ -49,7 +49,8 @@ export function PrefsDialog({ onClose }: { onClose: () => void }) {
             </button>
           ))}
         </nav>
-        <div className="prefs-page">
+        {/* The key: each page opens at its top, wherever the one before it was scrolled to. */}
+        <div key={tab} className="prefs-page">
           {tab === 'general' && <GeneralPage />}
           {tab === 'appearance' && <AppearancePage />}
           {tab === 'interface' && <InterfacePage />}
@@ -502,7 +503,8 @@ function InterfacePage() {
   );
   const reset = () => {
     resetTips();
-    setPrefs({ simpleMode: false, showHints: true, layoutMirror: false, hiddenToolbar: [], hiddenTabs: [], timelineWheel: 'scroll', clipThumbs: true, clipWaves: true, transitionDuration: 0.6 });
+    // Simple mode stays as it is: it is no part of the layout and has its own switch at the top of this page.
+    setPrefs({ showHints: true, layoutMirror: false, hiddenToolbar: [], hiddenTabs: [], timelineWheel: 'scroll', clipThumbs: true, clipWaves: true, transitionDuration: 0.6 });
     window.dispatchEvent(new Event('kadro:resetLayout'));
     toast(t('ui.resetDone'), 'success');
   };
@@ -535,7 +537,7 @@ function InterfacePage() {
       <span className="panel-hint" style={{ margin: 0 }}>
         {t('ui.customizeHint')}
       </span>
-      <div className="row wrap">
+      <div className="grid-2">
         <button className="btn small" onClick={() => setPrefs({ hiddenToolbar: [] })} disabled={prefs.hiddenToolbar.length === 0}>
           {t('ui.showButtons')}
         </button>

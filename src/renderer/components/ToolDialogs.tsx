@@ -68,6 +68,8 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
     setProgress(0);
     let ok = false;
     const signal = CANCELLABLE.includes(kind) ? (stopper.current = new AbortController()).signal : undefined;
+    // A count of null: a clip on a locked track stopped the tool, and the tool has said so. Nothing is added
+    // to that message, and the window stays open and idle, as after a failure.
     try {
       if (kind === 'stabilize') ok = await stabilizeClip(targets[0], { smoothing, zoom }, setProgress, signal);
       else if (kind === 'slowmo') ok = await smoothSlowMotion(targets[0], slowMode, setProgress, signal);
@@ -75,24 +77,24 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
       else if (kind === 'denoise') ok = await denoiseClip(targets[0], denoiseMethod === 'neural' ? { strength, voice: false, method: 'neural' } : { strength, voice }, setProgress, signal);
       else if (kind === 'loudness') {
         const n = await normalizeLoudness(targets, Number(target), setProgress);
-        ok = n > 0;
-        toast(n > 0 ? t('enh.loudnessDone', { n }) : t('enh.loudnessNone'), n > 0 ? 'success' : 'error');
+        ok = n !== null && n > 0;
+        if (n !== null) toast(n > 0 ? t('enh.loudnessDone', { n }) : t('enh.loudnessNone'), n > 0 ? 'success' : 'error');
       } else if (kind === 'scenes') {
         const n = await splitAtScenes(targets[0], sensitivity);
-        toast(n > 0 ? t('tools.scenesDone', { n }) : t('tools.scenesNone'), n > 0 ? 'success' : 'info');
-        ok = true;
+        if (n !== null) toast(n > 0 ? t('tools.scenesDone', { n }) : t('tools.scenesNone'), n > 0 ? 'success' : 'info');
+        ok = n !== null;
       } else if (kind === 'beats') {
         const r = await markBeats(targets[0], beatMode);
         toast(r.count > 0 ? t('tools.beatsDone', { n: r.count, bpm: r.bpm || '—' }) : t('tools.beatsNone'), r.count > 0 ? 'success' : 'info');
         ok = true;
       } else if (kind === 'silence') {
         const n = await removePauses(targets[0], { thresholdDb: silenceDb, minPause, keep });
-        toast(n > 0 ? t('tools.silenceDone', { n }) : t('tools.silenceNone'), n > 0 ? 'success' : 'info');
-        ok = n > 0;
+        if (n !== null) toast(n > 0 ? t('tools.silenceDone', { n }) : t('tools.silenceNone'), n > 0 ? 'success' : 'info');
+        ok = n !== null && n > 0;
       } else {
         const n = duckUnderVoice(targets[0], duckDb, sensitivity);
-        toast(n > 0 ? t('tools.duckDone', { n }) : t('tools.duckNone'), n > 0 ? 'success' : 'info');
-        ok = true;
+        if (n !== null) toast(n > 0 ? t('tools.duckDone', { n }) : t('tools.duckNone'), n > 0 ? 'success' : 'info');
+        ok = n !== null;
       }
     } catch (e) {
       // A file that cannot be read (Beat markers, scenes, pauses): say why; the dialog stays open and usable.
@@ -110,7 +112,7 @@ export function EnhanceDialog({ kind, onClose }: { kind: EnhanceKind; onClose: (
   const indeterminate = NO_PROGRESS.includes(kind);
   // One value for the bar, its label and Cancel: whole percents rounded down, at most 99 until the tool
   // reports it is done (1), so «100%» never shows while Cancel can still stop the calculation
-  // (AC2-media#2: stabilising reports up to 0.9995 before it is done). The nudge keeps 0.29 at 29%
+  // (stabilising reports up to 0.9995 before it is done). The nudge keeps 0.29 at 29%
   // (0.29 × 100 is 28.999…).
   const percent = progress === null || !(progress > 0) ? 0 : progress >= 1 ? 100 : Math.min(99, Math.floor(progress * 100 + 1e-9));
   // At 100% the copy is made and being put in place: there is nothing left to stop.

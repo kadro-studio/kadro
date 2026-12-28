@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
+import { TITLE_BAR_HEIGHT } from '../../shared/brand';
 import { Icon } from './Icon';
 
 export type MenuEntry =
@@ -22,6 +23,16 @@ interface MenuState {
 }
 
 const useMenu = create<MenuState>(() => ({ menu: null }));
+
+/** Free strip kept between the menu and the left, right and bottom edges of the window. */
+const EDGE = 8;
+/**
+ * The menu starts under the title bar and its strip: over the bar a press would move the window instead of reaching
+ * the entry, and the window's own buttons are drawn there.
+ */
+const TOP = TITLE_BAR_HEIGHT + EDGE;
+
+type OpenMenu = NonNullable<MenuState['menu']>;
 
 export function openContextMenu(x: number, y: number, items: MenuEntry[]): void {
   useMenu.setState({ menu: { x, y, items } });
@@ -63,14 +74,27 @@ export function MenuItems({ items, onDone }: { items: MenuEntry[]; onDone: () =>
 export function ContextMenuHost() {
   const menu = useMenu((s) => s.menu);
   const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ x: 0, y: 0 });
+  const [placed, setPlaced] = useState<{ menu: OpenMenu; x: number; y: number; width?: number } | null>(null);
 
+  // A new menu is first drawn unseen in the corner, measured there and only then placed: at the pointer, but whole
+  // inside the window and under the title bar. Its size therefore never depends on where the menu before it stood.
+  // A menu taller than that room scrolls (.context-menu in styles.css); it is made wider by its scrollbar, so that
+  // its rows keep their width (2 px more, because both measured sizes are rounded).
+  // Measured by its layout size: getBoundingClientRect would include the 99 % scale its pop-in animation has now.
   useLayoutEffect(() => {
-    if (!menu || !ref.current) return;
-    const r = ref.current.getBoundingClientRect();
-    setPos({
-      x: Math.min(menu.x, window.innerWidth - r.width - 8),
-      y: Math.min(menu.y, window.innerHeight - r.height - 8),
+    const el = ref.current;
+    if (!menu || !el) {
+      setPlaced(null);
+      return;
+    }
+    const bar = el.offsetWidth - el.clientWidth - 2 * el.clientLeft;
+    const w = Math.min(el.offsetWidth + (bar > 0 ? bar + 2 : 0), window.innerWidth - 2 * EDGE);
+    const h = el.offsetHeight;
+    setPlaced({
+      menu,
+      x: Math.max(EDGE, Math.min(menu.x, window.innerWidth - w - EDGE)),
+      y: Math.max(TOP, Math.min(menu.y, window.innerHeight - h - EDGE)),
+      width: bar > 0 ? w : undefined,
     });
   }, [menu]);
 
@@ -84,16 +108,25 @@ export function ContextMenuHost() {
     window.addEventListener('pointerdown', close, true);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', closeContextMenu);
+    // Its place was right for the window as it was.
+    window.addEventListener('resize', closeContextMenu);
     return () => {
       window.removeEventListener('pointerdown', close, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', closeContextMenu);
+      window.removeEventListener('resize', closeContextMenu);
     };
   }, [menu]);
 
   if (!menu) return null;
+  const at = placed?.menu === menu ? placed : null;
   return (
-    <div ref={ref} className="context-menu" style={{ left: pos.x, top: pos.y }} onContextMenu={(e) => e.preventDefault()}>
+    <div
+      ref={ref}
+      className="context-menu"
+      style={at ? { left: at.x, top: at.y, width: at.width } : { left: 0, top: TOP, visibility: 'hidden' }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
       <MenuItems items={menu.items} onDone={closeContextMenu} />
     </div>
   );

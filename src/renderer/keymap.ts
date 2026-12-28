@@ -17,7 +17,7 @@ export interface CommandDef {
 const cmd = (group: CommandGroup, id: string, label: I18nKey, ...keys: string[]): CommandDef => ({ id, group, label, keys });
 
 export const COMMANDS: CommandDef[] = [
-  // First on purpose: commandFor() is first-wins, and Ctrl+K used to be a second binding of Split (B4).
+  // First on purpose: commandFor() is first-wins, and Ctrl+K used to be a second binding of Split.
   cmd('tools', 'palette', 'cmd.palette', 'Ctrl+KeyK'),
   cmd('file', 'newProject', 'menu.new', 'Ctrl+KeyN'),
   cmd('file', 'openProject', 'menu.open', 'Ctrl+KeyO'),
@@ -244,7 +244,7 @@ export function isCustomized(id: string): boolean {
 }
 
 /**
- * Start-up clean-up of a saved keymap (B4). The palette's default key, Ctrl+K, was a second key of Split before, so a
+ * Start-up clean-up of a saved keymap. The palette's default key, Ctrl+K, was a second key of Split before, so a
  * keymap saved by an older version can hold it for another command. For each such command: when it has another key,
  * it loses the shared one (the palette wins); when that was its only key, the user's binding wins and the palette
  * loses the combo. Pure and idempotent; returns the given object itself when there is nothing to clean.

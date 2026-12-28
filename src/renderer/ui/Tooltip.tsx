@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { placeTip, type TipPlace, type TipRect } from './tipPlace';
 
 interface Tip {
   text: string;
-  x: number;
-  y: number;
-  below: boolean;
+  anchor: TipRect;
 }
 
 const DELAY = 450;
@@ -16,6 +15,8 @@ const DELAY = 450;
  */
 export function TooltipHost() {
   const [tip, setTip] = useState<Tip | null>(null);
+  const [placed, setPlaced] = useState<{ tip: Tip; at: TipPlace } | null>(null);
+  const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let timer = 0;
@@ -41,8 +42,7 @@ export function TooltipHost() {
       timer = window.setTimeout(() => {
         if (target !== el || !el.isConnected) return;
         const r = el.getBoundingClientRect();
-        const below = r.top < 60;
-        setTip({ text, x: r.left + r.width / 2, y: below ? r.bottom + 8 : r.top - 8, below });
+        setTip({ text, anchor: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } });
       }, DELAY);
     };
     window.addEventListener('pointerover', over, true);
@@ -50,6 +50,7 @@ export function TooltipHost() {
     window.addEventListener('wheel', hide, true);
     window.addEventListener('keydown', hide, true);
     window.addEventListener('blur', hide);
+    window.addEventListener('resize', hide);
     return () => {
       hide();
       window.removeEventListener('pointerover', over, true);
@@ -57,13 +58,28 @@ export function TooltipHost() {
       window.removeEventListener('wheel', hide, true);
       window.removeEventListener('keydown', hide, true);
       window.removeEventListener('blur', hide);
+      window.removeEventListener('resize', hide);
     };
   }, []);
 
+  // The size of a hint depends on its text. It is drawn once unseen, measured, and given its place before the
+  // window is painted, so it never shows in a wrong place and never leaves the window (tipPlace.ts).
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!tip || !el) return;
+    const r = el.getBoundingClientRect();
+    const size = { width: Math.ceil(r.width), height: Math.ceil(r.height) };
+    setPlaced({ tip, at: placeTip(tip.anchor, size, { width: window.innerWidth, height: window.innerHeight }) });
+  }, [tip]);
+
   if (!tip) return null;
-  const left = Math.min(window.innerWidth - 12, Math.max(12, tip.x));
+  const at = placed?.tip === tip ? placed.at : null;
   return (
-    <div className={`tooltip ${tip.below ? 'below' : ''}`} style={{ left, top: tip.y }}>
+    <div
+      ref={box}
+      className={`tooltip ${at?.below ? 'below' : ''}`}
+      style={at ? { left: at.left, top: at.top } : { left: 0, top: 0, visibility: 'hidden' }}
+    >
       {tip.text}
     </div>
   );

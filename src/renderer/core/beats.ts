@@ -10,7 +10,7 @@ const HOP = 256;
  * Seconds from the start of an analysis frame to the sound that makes its flux
  * peak. With a Hann window and log magnitudes an attack shows as soon as it
  * enters the window's tail, well before the window's middle (measured on click
- * tracks, see the beat tests).
+ * tracks).
  */
 const LEAD = 0.041;
 
@@ -193,8 +193,8 @@ function peakOffset(env: Float32Array, i: number): number {
 /**
  * When a tempo stands out (standsOut): how far the autocorrelation at the beat
  * period rises above its level over all the tempos looked at (60 to 200 BPM).
- * Measured in round 1 on about 330 sounds (the beat-01 checks of the dynamics
- * tests: game soundtracks and voice lines, Windows sounds, synthetic music and
+ * Measured on about 330 sounds
+ * (game soundtracks and voice lines, Windows sounds, synthetic music and
  * speech):
  * - CONTRAST, the peak over the median: music with a clear beat reaches 2 and
  *   more (synthetic songs 40 to 50); recorded speech of 20 s to 3 min stays at
@@ -218,7 +218,7 @@ const STEADY_Z_SECONDS = 30;
 /**
  * The contrast a short file needs instead of STEADY_CONTRAST, as [shorter than
  * (seconds), contrast]: the first row that applies counts. The fewer the frames,
- * the more a chance peak stands out. Measured in fix round 2: speech that passed
+ * the more a chance peak stands out. Measured: speech that passed
  * the plain test (cuts of synthesised speech at random places, recorded voice
  * lines) reaches a contrast of 2.4 at 7 to 10 s, 4.6 at 4 to 7 s and 9 under
  * 4 s, while short music files (Windows rings and alarms, game club loops)
@@ -241,8 +241,8 @@ const SHORT_SLACK = 0.05;
  * Real onsets: the 99th percentile of the lasting rise (onsetShape) over the
  * hops the tempo is measured on must reach this, or the sound is `held` and
  * never steady. The levels are taken as if the file were played at full level,
- * so the test says the same for a quiet file as for a loud one. Measured in fix
- * round 2: steady tones, hums and drones (sines, chords, mains hum, sub-bass
+ * so the test says the same for a quiet file as for a loud one.
+ * Measured: steady tones, hums and drones (sines, chords, mains hum, sub-bass
  * drones; wav, mp3, AAC and Opus; loud or 40 dB down) reach 0.81 at most and
  * mostly stay under 0.3, while every song and game track that passes the tempo
  * tests reaches 1.55 or more (most of them 3 and more). Not told apart: in a pad
@@ -345,7 +345,7 @@ function quantile(xs: Float32Array, q: number): number {
  * with even gaps. But such a pad swells and fades alike, as much fall as rise
  * (rises 1.15 times the falls at most), while a struck or plucked note jumps up
  * and dies away slowly (1.55 to 2.15 in the songs this way lets through).
- * Together, in fix round 2, the tests let through 3 of 195 songs and game tracks
+ * Together, as measured, the tests let through 3 of 195 songs and game tracks
  * the other tests reject, but no speech, sound effect, noise, tone or pad
  * (detuned saw pads and drones of 5 to 30 cents, 30 to 90 s, with and without a
  * swell). Music whose notes stop as abruptly as they start (an organ, gated
@@ -492,11 +492,12 @@ export function analyzeBeats(pcm: Float32Array, rate: number): BeatAnalysis {
   const kept = gaps.slice(cut, gaps.length - cut);
   const typical = kept.reduce((a, b) => a + b, 0) / kept.length;
   // Steady: real onsets, and a tempo that stands out or holds throughout with
-  // struck notes. Measured in fix round 2 on files with 4 beats or more: 132 of
-  // 195 songs and game tracks pass (130 before the round), and 15 of 40 mixes of
-  // them with speech, but no tone, hum or drone (54 of 86 before), no noise, 2
-  // of 302 voice lines (79 before), 3 of 67 voice-overs (counting aloud, two
-  // 10 s strings of shouted lines) and 8 of 265 sound effects (51 before).
+  // struck notes. Measured on files with 4 beats or more (in brackets
+  // with "was": what an earlier form of the test let through): 132 of
+  // 195 songs and game tracks pass (was 130), and 15 of 40 mixes of them with
+  // speech, but no tone, hum or drone (was 54 of 86), no noise, 2 of 302 voice
+  // lines (was 79), 3 of 67 voice-overs (counting aloud, two 10 s strings of
+  // shouted lines) and 8 of 265 sound effects (was 51).
   const steady =
     !held &&
     (standsOut(tempo, pcm.length / rate, n * dt) ||

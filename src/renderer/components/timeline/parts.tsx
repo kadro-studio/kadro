@@ -517,6 +517,13 @@ export const ClipView = memo(function ClipView(p: ClipViewProps) {
   const ticks = hasAudio && !!beatGrid;
   // Fade handles sit on the top corners, at the inner end of each fade.
   const fadeX = (len: number) => Math.min(Math.max(0, Math.min(len, clip.duration) * pps - 5), width - 10);
+  // The length shown while a fade is dragged stands beside its handle, 12 px further in, and stops at the clip's far edge
+  // (100 % is the label's own width). In a clip narrower than the label it starts at the clip's left edge: the number
+  // stays in sight, the unit after it is cut.
+  const tipPlace = ({ side, len }: { side: 'in' | 'out'; len: number }): React.CSSProperties =>
+    side === 'in'
+      ? { left: 0, transform: `translateX(max(0px, min(${fadeX(len) + 12}px, ${width}px - 100%)))` }
+      : { right: 0, transform: `translateX(max(${-fadeX(len) - 12}px, 100% - ${width}px))` };
   const fadeHandles = !track.locked && !p.razor && width >= 26;
   const thumbs = usePrefs((s) => s.clipThumbs);
   const waves = usePrefs((s) => s.clipWaves);
@@ -597,19 +604,19 @@ export const ClipView = memo(function ClipView(p: ClipViewProps) {
           <div
             className={`fade-handle in ${clip.fadeIn > 0 ? 'set' : ''}`}
             style={{ left: fadeX(clip.fadeIn) }}
-            title={t('fade.handle')}
+            title={t('fade.handle', { name: t('p.fadeIn') })}
             onPointerDown={(e) => p.onFadeDown(e, clip, 'in')}
           />
           <div
             className={`fade-handle out ${clip.fadeOut > 0 ? 'set' : ''}`}
             style={{ right: fadeX(clip.fadeOut) }}
-            title={t('fade.handle')}
+            title={t('fade.handle', { name: t('p.fadeOut') })}
             onPointerDown={(e) => p.onFadeDown(e, clip, 'out')}
           />
         </>
       )}
       {p.fadeTip && (
-        <span className="fade-tip" style={p.fadeTip.side === 'in' ? { left: fadeX(p.fadeTip.len) + 12 } : { right: fadeX(p.fadeTip.len) + 12 }}>
+        <span className="fade-tip" style={tipPlace(p.fadeTip)}>
           {t('prefs.seconds', { n: p.fadeTip.len.toFixed(2) })}
         </span>
       )}

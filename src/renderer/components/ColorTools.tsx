@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import type { Draft } from 'immer';
 import {
   CURVE_CHANNELS,
@@ -10,7 +10,7 @@ import {
   isIdentityCurve,
   type CurveChannel,
 } from '../core/curves';
-import type { Clip, CurvePoint, HslBand } from '../core/types';
+import type { Clip, CurvePoint, Curves, HslBand } from '../core/types';
 import { useT, type I18nKey } from '../i18n';
 import { IconButton, Section, SliderField } from '../ui/controls';
 
@@ -20,12 +20,18 @@ const CHANNEL_COLOR: Record<CurveChannel, string> = { master: '#f0f0f3', r: '#ff
 const SIZE = 256;
 const HIT = 12;
 
-/** Tone curves: click to add a point, drag to move, double-click to remove. */
-export function CurvesSection({ clip, set }: { clip: Clip; set: Setter }) {
+/**
+ * The graph of the tone curves. A component of its own, so that it is drawn when its section is opened: opening a section
+ * renders its content only, and an effect of CurvesSection would leave the new canvas empty until the next change.
+ */
+function CurveGraph({ canvas, curves, channel, onDown, onDouble }: {
+  canvas: RefObject<HTMLCanvasElement | null>;
+  curves: Curves;
+  channel: CurveChannel;
+  onDown: (e: React.PointerEvent) => void;
+  onDouble: (e: React.MouseEvent) => void;
+}) {
   const t = useT();
-  const [channel, setChannel] = useState<CurveChannel>('master');
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const curves = clip.curves ?? defaultCurves();
   const points = curves[channel];
 
   useEffect(() => {
@@ -73,7 +79,18 @@ export function CurvesSection({ clip, set }: { clip: Clip; set: Setter }) {
       ctx.fill();
       ctx.stroke();
     }
-  }, [curves, channel, points]);
+  }, [canvas, curves, channel, points]);
+
+  return <canvas ref={canvas} className="curves-canvas" width={SIZE} height={SIZE} onPointerDown={onDown} onDoubleClick={onDouble} title={t('curves.hint')} />;
+}
+
+/** Tone curves: click to add a point, drag to move, double-click to remove. */
+export function CurvesSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
+  const t = useT();
+  const [channel, setChannel] = useState<CurveChannel>('master');
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const curves = clip.curves ?? defaultCurves();
+  const points = curves[channel];
 
   const write = (pts: CurvePoint[], final: boolean) =>
     set((c) => {
@@ -133,6 +150,8 @@ export function CurvesSection({ clip, set }: { clip: Clip; set: Setter }) {
   return (
     <Section
       id="curves"
+      defaultOpen={defaultOpen}
+      forceOpen={forceOpen}
       title={t('sec.curves')}
       actions={<IconButton icon="reset" size={14} className="small" title={t('p.reset')} onClick={() => set((c) => void (c.curves = null), true)} />}
     >
@@ -144,13 +163,13 @@ export function CurvesSection({ clip, set }: { clip: Clip; set: Setter }) {
           </button>
         ))}
       </div>
-      <canvas ref={canvas} className="curves-canvas" width={SIZE} height={SIZE} onPointerDown={onDown} onDoubleClick={onDouble} title={t('curves.hint')} />
+      <CurveGraph canvas={canvas} curves={curves} channel={channel} onDown={onDown} onDouble={onDouble} />
     </Section>
   );
 }
 
 /** Hue / saturation / lightness per colour range. */
-export function HslSection({ clip, set }: { clip: Clip; set: Setter }) {
+export function HslSection({ clip, set, defaultOpen, forceOpen }: { clip: Clip; set: Setter; defaultOpen?: boolean; forceOpen?: number }) {
   const t = useT();
   const [band, setBand] = useState<HslBand>('orange');
   const hsl = clip.hsl ?? defaultHsl();
@@ -164,6 +183,8 @@ export function HslSection({ clip, set }: { clip: Clip; set: Setter }) {
   return (
     <Section
       id="hsl"
+      defaultOpen={defaultOpen}
+      forceOpen={forceOpen}
       title={t('sec.hsl')}
       actions={<IconButton icon="reset" size={14} className="small" title={t('p.reset')} onClick={() => set((c) => void (c.hsl = null), true)} />}
     >

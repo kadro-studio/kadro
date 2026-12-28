@@ -36,7 +36,8 @@ export function problemOf(text: string): ReadProblem {
  * codes below, and what the text names; null for any other message. The text is a whole sentence and stands alone.
  *   KADRO_BAD_CLIP_SPEED, KADRO_BAD_SOUND_SEGMENT   a clip's numbers cannot be right (main/render.ts)
  *   KADRO_TEMP_NO_SPACE|<folder>|<MB needed>|<MB free>, KADRO_TEMP_UNWRITABLE|<folder>|<reason>
- *                                                   the temp folder a long mix goes through (main/render.ts tempFailure)
+ *                                                   the temp folder that a long mix and the sound of clips on a speed curve go through
+ *                                                   (main/render.ts tempFailure)
  */
 export function codedFailure(message: string): { key: I18nKey; params?: Record<string, string> } | null {
   if (message.includes('KADRO_BAD_CLIP_SPEED')) return { key: 'export.badSpeed' };

@@ -249,7 +249,7 @@ export function beatPoints(p: Project, exclude: Set<string>, zoom?: { pps: numbe
 /**
  * How much closer than the gap two beats kept by beatsApart may come. The beats the analysis
  * finds are a little uneven: in real music the gap between two beats varies by 2 to 14 % (90 %
- * of them, measured in fix round 2). With the exact gap, a song whose beats are on average just
+ * of them, as measured). With the exact gap, a song whose beats are on average just
  * over it apart would lose 15 to 45 % of them at random; with 10 % less it keeps all or nearly
  * all, while beats twice as dense are still thinned.
  */

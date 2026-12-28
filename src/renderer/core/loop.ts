@@ -1,4 +1,4 @@
-// Seamless loop (batch B, B2): the start of the video cross-fades over its end, picture and sound, so a replayed
+// Seamless loop: the start of the video cross-fades over its end, picture and sound, so a replayed
 // short runs on without a seam. Pure: applyLoop mutates the project it is given (an immer draft inside edit(), or a
 // plain object in the unit check) and checks everything before its first change.
 //
@@ -8,8 +8,8 @@
 // L - 1 frame, so the last frame is the start at L - 1 frame and the replay goes on with frame L; the sound of the
 // old end fades out over the same frames. The picture's fade starts one frame before the overlap, so its n frames
 // show the start at 1/n ... 1. A still element that is on screen all along is not faded (see applyLoop). Starts
-// that lie on a frame stay on one bit for bit, and no end lies past the time of its frame. See
-// NOTES\batch-B\design-b2.md.
+// that lie on a frame stay on one bit for bit, and no end lies past the time of its
+// frame.
 import { evalKeyframes } from './keyframes';
 import { splitLinked } from './links';
 import { clipEnd, makeTrack, mediaMap, nextTrackName, projectDuration, sortClips } from './project';

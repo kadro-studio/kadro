@@ -1,4 +1,4 @@
-// Pre-export check (batch B, B1b; design-b1b.md): runs its parts on what the export would contain and gathers the
+// Pre-export check: runs its parts on what the export would contain and gathers the
 // findings. Advice only: nothing here changes the project, the settings or the export.
 import type { ExportFormat, SoundCheck } from '../../shared/api';
 import { api } from '../api';

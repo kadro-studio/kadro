@@ -431,6 +431,21 @@ await win.screenshot({ path: path.join(outDir, '06-text-tab.png') });
 await win.click('.rail-btn:nth-child(3)');
 await win.waitForTimeout(200);
 await win.screenshot({ path: path.join(outDir, '07-transitions-tab.png') });
+// Simple mode: Mods and Workshop stand in the menu at the rail's bottom, the other tabs keep their places.
+const railState = () =>
+  win.evaluate(() => ({ buttons: document.querySelectorAll('.rail-btn').length, more: !!document.querySelector('.rail-btn.rail-more:last-child'), tab: window.__vr.useEditor.getState().leftTab }));
+await win.evaluate(() => window.__vr.setPrefs({ simpleMode: true }));
+await win.click('.rail-more');
+await win.click('.rail-menu .menu-item >> nth=0');
+await win.waitForTimeout(200);
+await win.screenshot({ path: path.join(outDir, '07b-simple-more.png') });
+const railSimple = await railState();
+await win.evaluate(() => window.__vr.setPrefs({ simpleMode: false }));
+await win.waitForTimeout(100);
+const railFull = await railState();
+log('side tabs', JSON.stringify({ railSimple, railFull }));
+if (railSimple.buttons !== 8 || !railSimple.more || railSimple.tab !== 'mods') problems.push(`Simple mode's side tabs: ${JSON.stringify(railSimple)}`);
+if (railFull.buttons !== 9 || railFull.more) problems.push(`side tabs after Simple mode: ${JSON.stringify(railFull)}`);
 await win.click('.rail-btn:nth-child(1)');
 await win.keyboard.press('Control+z');
 await win.keyboard.press('Control+Shift+z');

@@ -38,6 +38,8 @@ export interface Prefs {
   newProjectFps: number;
   /** Beginner mode: professional tools (curves, masks, keyframes, trim tools…) are hidden. */
   simpleMode: boolean;
+  /** The edition of Simple mode this person knows (2: with the menus for rarely used tools). Below it, a card says once what has moved. */
+  simpleSeen: number;
   /** The welcome screen has been answered. */
   onboarded: boolean;
   showHints: boolean;
@@ -67,7 +69,7 @@ export interface Prefs {
   /** Saved and installed appearance themes. */
   myThemes: { id: string; name: string; theme: ThemePrefs }[];
   recent: RecentProject[];
-  /** Settings → Performance (render-load.md §2). */
+  /** Settings → Performance: how hard exports and media tools may push the computer. */
   perf: PerfPrefs;
 }
 
@@ -89,6 +91,7 @@ const DEFAULTS: Prefs = {
   newProjectFormat: 'auto',
   newProjectFps: 30,
   simpleMode: false,
+  simpleSeen: 2,
   onboarded: false,
   showHints: true,
   layoutMirror: false,
@@ -112,6 +115,8 @@ function load(): Prefs {
   try {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? 'null') as Partial<Prefs> | null;
     if (raw && raw.showHints === undefined) raw.showHints = !raw.onboarded;
+    // Saved by a version without this field: someone who has Simple mode on knows its first edition.
+    if (raw && raw.simpleSeen === undefined) raw.simpleSeen = raw.simpleMode ? 1 : 2;
     return { ...DEFAULTS, ...(raw ?? {}), theme: { ...DEFAULTS.theme, ...(raw?.theme ?? {}) }, perf: normalizePerf(raw?.perf) };
   } catch {
     return { ...DEFAULTS };

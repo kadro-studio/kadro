@@ -2,6 +2,21 @@
 // runs this file in plain Node). Shared by measureLoudness (media.ts) and the pre-export check's sound pass (render.ts).
 import type { Loudness } from '../shared/api';
 
+/** The colours ffmpeg puts into its log when the user's environment asks for them (AV_LOG_FORCE_COLOR), also before the "[". */
+const LOG_COLOURS = /\x1b\[[0-9;]*m/g;
+
+/**
+ * The lines of ffmpeg's log that a filter of a graph wrote ("[Parsed_astats_2 @ 0x…] Number of samples: 96000"), in
+ * order; `filter` is its name, or several as "a|b". `rest` is the log from after the line's "[…] " on, without
+ * colours. The log also holds the media file's own tags, before every report: a title or a comment never starts a
+ * line, but a language tag with a line break in it can, so of several lines the last is the one to trust.
+ */
+export function filterLines(log: string, filter: string): { filter: string; rest: string }[] {
+  const plain = log.replace(LOG_COLOURS, '');
+  const line = new RegExp(`(?<=^|[\\r\\n])\\[Parsed_(${filter})_\\d+ @ [^\\]\\r\\n]*\\] ?`, 'g');
+  return [...plain.matchAll(line)].map((m) => ({ filter: m[1], rest: plain.slice(m.index + m[0].length) }));
+}
+
 /**
  * Integrated loudness and true peak from `loudnorm=print_format=json`'s report (the last JSON object in the log), as
  * measureLoudness has always read it; null when there is none.
@@ -21,12 +36,18 @@ export function parseLoudnorm(stderr: string): Loudness | null {
 /** ebur128 reports -70 LUFS (its gate) for silence: that is no sound, as loudnorm's -inf. */
 const EBUR128_FLOOR = -69.95;
 
-/** Integrated loudness (LUFS) from ebur128's summary; -Infinity for silence, null when there is no summary. */
+/**
+ * Integrated loudness (LUFS) from ebur128's own summary (the last one: filterLines); -Infinity for silence, null when
+ * there is none. A sound whose format changes midway has a summary for each part, as ffmpeg then starts its filters
+ * anew: a silent one is passed over for the last one with sound.
+ */
 export function parseEbur128(stderr: string): number | null {
-  const m = /Summary:[\s\S]*?\bI:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LUFS/.exec(stderr);
-  if (!m) return null;
-  const v = Number(m[1]);
-  return Number.isFinite(v) && v > EBUR128_FLOOR ? v : -Infinity;
+  const told = filterLines(stderr, 'ebur128')
+    .filter((l) => l.rest.startsWith('Summary:'))
+    .map((l) => /\bI:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LUFS/.exec(l.rest)?.[1])
+    .filter((v) => v !== undefined)
+    .map((v) => (Number(v) > EBUR128_FLOOR ? Number(v) : -Infinity));
+  return told.filter((v) => v > -Infinity).pop() ?? told.pop() ?? null;
 }
 
 /** Exports up to this long are measured with loudnorm (as «Normalize loudness» does); longer ones with ebur128. */
@@ -37,11 +58,14 @@ export function meterFilter(duration: number): string {
   return duration <= LOUDNORM_MAX_SECONDS ? 'loudnorm=print_format=json' : 'ebur128=framelog=quiet';
 }
 
-/** Integrated loudness from either meter's report; null when neither reported. */
+/**
+ * Integrated loudness from the report of the meter that ran; null when it did not report. That meter wrote the last
+ * line of either: what looks like the other one's report comes from a file's tags and is not read.
+ */
 export function parseMeter(stderr: string): number | null {
-  const ebu = parseEbur128(stderr);
-  if (ebu !== null) return ebu;
-  return parseLoudnorm(stderr)?.lufs ?? null;
+  const report = filterLines(stderr, 'ebur128|loudnorm').pop();
+  if (!report) return null;
+  return report.filter === 'ebur128' ? parseEbur128(stderr) : (parseLoudnorm(report.rest)?.lufs ?? null);
 }
 
 /** silencedetect's settings for the check: quieter than -50 dBFS for at least 50 ms is silence. */
@@ -64,8 +88,6 @@ export function leadingSilence(stderr: string, duration: number): number {
 
 /** A line of the log that silencedetect wrote ("[silencedetect @ 0x…] silence_start: 0"), not a line of a file's metadata. */
 const SILENCE_LINE = /^\[[^\]]*silencedetect[^\]]*\]/;
-/** The colours ffmpeg puts into its log when the user's environment asks for them (AV_LOG_FORCE_COLOR), also before the "[". */
-const LOG_COLOURS = /\x1b\[[0-9;]*m/g;
 /** Longer than any line of silencedetect: a line that passes it is another's, and only its end is waited for. */
 const SILENCE_LINE_MAX = 1024;
 

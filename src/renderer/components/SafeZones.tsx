@@ -1,4 +1,4 @@
-// Safe-zones overlay (batch B, B1a). A DOM layer portalled into the preview stage and laid exactly over the rendered
+// Safe-zones overlay. A DOM layer portalled into the preview stage and laid exactly over the rendered
 // frame (the canvas box), so it follows resizes and letterboxing. Not part of the canvas: never in an export or a snapshot.
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';

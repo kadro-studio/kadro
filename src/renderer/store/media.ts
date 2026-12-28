@@ -286,7 +286,7 @@ export async function confirmTransparent(m: MediaAsset, tool: I18nKey): Promise<
     ],
     cancelId: 'cancel',
     // The question may come up while the keyboard is in use (Ctrl+R, Space to play): Space and
-    // Enter press «Cancel»; only a click on «Continue» loses the transparency (AC2-tools#1).
+    // Enter press «Cancel»; only a click on «Continue» loses the transparency.
     focus: 'cancel',
   });
   return answer === 'go';

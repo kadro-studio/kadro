@@ -192,7 +192,7 @@ export interface Loudness {
   peak: number;
 }
 
-/** The pre-export check's sound pass (batch B, B1b): the export's sound segments, as ExportSpec.audio, and its length. */
+/** The pre-export check's sound pass: the export's sound segments, as ExportSpec.audio, and its length. */
 export interface SoundCheckSpec {
   audio: AudioSegment[];
   duration: number;
@@ -384,6 +384,9 @@ export interface ExportResult {
   /** Only when there are any. */
   soundCuts?: SoundCut[];
 }
+
+/** What came of playing an exported file: opened, no longer there, or not opened (Windows has no program for it, or the path is not an export of this session). */
+export type PlayResult = 'ok' | 'missing' | 'failed';
 
 export interface AppInfo {
   version: string;
@@ -786,6 +789,8 @@ export interface VrApi {
   /** Close the window now, without asking again. */
   closeNow(): void;
   showItemInFolder(path: string): void;
+  /** Opens a file this session has finished exporting in the program Windows has for it; any other path is refused ('failed'). */
+  playExport(path: string): Promise<PlayResult>;
   appInfo(): Promise<AppInfo>;
   /** The system's preferred languages, most preferred first (BCP 47 tags such as 'uk-UA'); [] when unknown. */
   systemLanguages(): Promise<string[]>;

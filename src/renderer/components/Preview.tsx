@@ -1,22 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { contentSize, layerBox, pointInBox } from '../core/geometry';
 import { setPropAt, propValue } from '../core/keyframes';
 import { findClip, mediaMap, projectDuration } from '../core/project';
 import { resolveScene, type LayerPlan } from '../core/scene';
 import { formatTimecode, parseTimecode } from '../core/time';
+import type { Clip } from '../core/types';
 import { measureText } from '../engine/text';
 import { player } from '../engine/player';
 import { useT } from '../i18n';
 import { shortcutLabel, withShortcut } from '../keymap';
 import { commitPreview, previewEdit, select, toast, useEditor } from '../store/editor';
 import { setPrefs, usePrefs } from '../store/prefs';
+import { requestTextEdit } from '../store/textEdit';
 import { saveSnapshot, toggleLoop } from '../commands';
-import { openDialog, openProjectFile } from '../store/actions';
-import { MenuItems, type MenuEntry } from '../ui/ContextMenu';
+import type { MenuEntry } from '../ui/ContextMenu';
+import { placeRotateHandle } from '../ui/fitWindow';
 import { Icon } from '../ui/Icon';
+import { MoreMenu } from '../ui/MoreMenu';
 import { IconButton } from '../ui/controls';
 import { LevelMeter, ScopesPanel } from './Scopes';
+import { StartPanel } from './StartPanel';
 
 interface StageBox {
   left: number;
@@ -33,8 +36,6 @@ export function Preview() {
   const width = useEditor((s) => s.project.settings.width);
   const height = useEditor((s) => s.project.settings.height);
   const hasClips = useEditor((s) => s.project.tracks.some((tr) => tr.clips.length > 0));
-  // Files imported but none on the timeline yet: the next step, not the import hint (beginner-ux P13).
-  const hasMedia = useEditor((s) => s.project.media.length > 0);
   const showScopes = usePrefs((p) => p.showScopes);
 
   useEffect(() => {
@@ -70,43 +71,29 @@ export function Preview() {
     return () => ro.disconnect();
   }, [width, height]);
 
+  /** The unlocked clips drawn under the pointer, the topmost first. */
+  const hitsAt = (at: Point) => {
+    const rect = stageRef.current!.getBoundingClientRect();
+    const k = box.width / width;
+    return hitClips((at.clientX - rect.left - box.left) / k, (at.clientY - rect.top - box.top) / k);
+  };
+  const titlePress = useTitleDoubleClick((at) => titleToEdit(hitsAt(at)));
+
   const onStagePointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0 || (e.target as HTMLElement).closest('.sel-box')) return;
-    const s = useEditor.getState();
-    const rect = stageRef.current!.getBoundingClientRect();
-    const k = box.width / s.project.settings.width;
-    const px = (e.clientX - rect.left - box.left) / k;
-    const py = (e.clientY - rect.top - box.top) / k;
-    const media = mediaMap(s.project);
-    const plans = resolveScene(s.project, s.playhead, media).filter((p) => !p.tail && !p.track.locked);
-    for (let i = plans.length - 1; i >= 0; i--) {
-      const plan = plans[i];
-      if (pointInBox(layerBox(plan, planContent(plan, media), s.project.settings.width, s.project.settings.height), px, py)) {
-        select([plan.clip.id]);
-        return;
-      }
-    }
-    select([]);
+    const top = hitsAt(e)[0];
+    select(top ? [top.id] : []);
   };
 
   return (
     <div className="preview">
       <div className="preview-body">
-        <div className="preview-stage" ref={stageRef} onPointerDown={onStagePointerDown}>
+        <div className="preview-stage" ref={stageRef} onPointerDown={onStagePointerDown} {...titlePress}>
           <canvas ref={canvasRef} className="preview-canvas" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} />
           <TransformOverlay box={box} />
           {!hasClips && (
             <div className="preview-empty">
-              <div>
-                <img className="empty-logo" src="./logo.png" alt="" draggable={false} />
-                <h3>{hasMedia ? t('preview.nextTitle') : t('preview.emptyTitle')}</h3>
-                <div>{hasMedia ? t('preview.nextHint') : t('preview.emptyHint', { key: shortcutLabel('import') || '—' })}</div>
-                <button className="btn empty-template" onClick={() => openDialog('templates')}>
-                  <Icon name="layers" size={15} />
-                  {t('tpl.start')}
-                </button>
-                <RecentProjects />
-              </div>
+              <StartPanel />
             </div>
           )}
         </div>
@@ -117,22 +104,102 @@ export function Preview() {
   );
 }
 
-function RecentProjects() {
-  const t = useT();
-  const recent = usePrefs((p) => p.recent);
-  const hasMedia = useEditor((s) => s.project.media.length > 0);
-  if (recent.length === 0 || hasMedia) return null;
-  return (
-    <div className="recent-list">
-      <h4>{t('preview.recent')}</h4>
-      {recent.slice(0, 5).map((r) => (
-        <button key={r.path} className="recent-item" onClick={() => void openProjectFile(r.path)} title={r.path}>
-          <span>{r.name}</span>
-          <small>{r.path}</small>
-        </button>
-      ))}
-    </div>
-  );
+/** The clips of unlocked tracks drawn at a point of the frame (project pixels) at the playhead, the topmost first. */
+export function hitClips(px: number, py: number): Clip[] {
+  const s = useEditor.getState();
+  const { width, height } = s.project.settings;
+  const media = mediaMap(s.project);
+  return resolveScene(s.project, s.playhead, media)
+    .filter((p) => !p.tail && !p.track.locked && pointInBox(layerBox(p, planContent(p, media), width, height), px, py))
+    .map((p) => p.clip)
+    .reverse();
+}
+
+/**
+ * The title a double-click means, of the clips under the pointer (the topmost first): the topmost one. Adjustment and
+ * overlay layers cover the whole frame, so it is looked for under them; under a picture or a shape it is not.
+ */
+export function titleToEdit(hits: Clip[]): string | null {
+  const top = hits.find((c) => c.type !== 'adjustment' && c.type !== 'overlay');
+  return top?.type === 'text' ? top.id : null;
+}
+
+interface Point {
+  clientX: number;
+  clientY: number;
+}
+/** Two presses no further apart than this (ms) are a double-click. */
+const DOUBLE_MS = 400;
+/** A pointer that stays this close (px) to where it was pressed has not moved: a hand shakes by a pixel or two. */
+const STILL_PX = 4;
+const moved = (from: Point, to: Point) => Math.hypot(to.clientX - from.clientX, to.clientY - from.clientY) >= STILL_PX;
+
+/**
+ * A double-click on a title selects it and asks the inspector for its text field. It is told by its presses; the
+ * browser's own double-click serves people whose double-click is set slower in Windows. The selection box, which by
+ * the second press lies over the title, gets both presses, but while the pointer has not moved from a press on a
+ * title it does not hear of its moves: neither press shifts the title or leaves an undo step. Once the pointer has
+ * moved, the press is an ordinary drag, the second one too: people click a title and at once press again to drag it.
+ * The handles of the box are left alone, except a rotation handle that had to move into the frame: it covers a part
+ * of its title, or stands close by, so a double-click on it means that title.
+ */
+function useTitleDoubleClick(titleAt: (at: Point) => string | null) {
+  const last = useRef<(Point & { title: string; time: number; answered: boolean }) | null>(null);
+
+  /** The clip the selection box is drawn round, when it is a title. */
+  const selectedTitle = () => {
+    const { project, selection } = useEditor.getState();
+    const clip = findClip(project, selection[0])?.clip;
+    return clip?.type === 'text' ? clip.id : null;
+  };
+
+  const edit = (title: string) => {
+    player.pause();
+    select([title]);
+    requestTextEdit(title);
+  };
+
+  const onPointerDownCapture = (e: React.PointerEvent) => {
+    const before = last.current;
+    last.current = null;
+    // On the whole screen there is no inspector to type in.
+    if (e.button !== 0 || document.fullscreenElement) return;
+    const target = e.target as HTMLElement;
+    const movedHandle = target.closest('.sel-rotate.moved');
+    if (!movedHandle && target.closest('.sel-handle, .sel-rotate')) return;
+    const title = movedHandle ? selectedTitle() : titleAt(e);
+    if (!title) return;
+    const press = { clientX: e.clientX, clientY: e.clientY, title, time: e.timeStamp, answered: false };
+    last.current = press;
+    const second = before?.title === title && press.time - before.time <= DOUBLE_MS && !moved(before, press);
+    if (second) press.answered = true;
+    const end = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', end, true);
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (moved(press, ev)) end();
+      else ev.stopPropagation();
+    };
+    const onUp = () => {
+      end();
+      // After the click that is still to come, so that nothing takes the focus from the field again.
+      if (second) setTimeout(() => edit(title), 0);
+    };
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', end, true);
+  };
+
+  const onDoubleClick = (e: React.MouseEvent) => {
+    const press = last.current;
+    if (!press || press.answered || moved(press, e)) return;
+    press.answered = true;
+    edit(press.title);
+  };
+
+  return { onPointerDownCapture, onDoubleClick };
 }
 
 function planContent(plan: LayerPlan, media: Map<string, import('../core/types').MediaAsset>) {
@@ -150,6 +217,8 @@ function TransformOverlay({ box }: { box: StageBox }) {
   const playhead = useEditor((s) => s.playhead);
   const playing = useEditor((s) => s.playing);
   const [guides, setGuides] = useState<{ v: boolean; h: boolean }>({ v: false, h: false });
+  // The rotation handle's place while it is dragged: it stays where it was taken, under the pointer.
+  const [held, setHeld] = useState<{ at: ReturnType<typeof placeRotateHandle> } | null>(null);
 
   if (playing || selection.length !== 1 || box.width === 0) return null;
   const found = findClip(project, selection[0]);
@@ -171,6 +240,7 @@ function TransformOverlay({ box }: { box: StageBox }) {
     e.preventDefault();
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
+    if (kind === 'rotate') setHeld({ at: turnAt });
     const clip = found.clip;
     const x0 = propValue(clip, 'x', local);
     const y0 = propValue(clip, 'y', local);
@@ -229,6 +299,7 @@ function TransformOverlay({ box }: { box: StageBox }) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       setGuides({ v: false, h: false });
+      setHeld(null);
       commitPreview();
     };
     window.addEventListener('pointermove', onMove);
@@ -240,6 +311,10 @@ function TransformOverlay({ box }: { box: StageBox }) {
   const stretchable = found.clip.type === 'video' || found.clip.type === 'image';
   const x = box.left + lb.cx * k - w / 2;
   const y = box.top + lb.cy * k - h / 2;
+  // The picture is centred in its area, so the area is its size and twice its offset.
+  const area = { width: box.width + 2 * box.left, height: box.height + 2 * box.top };
+  const pivot = { x: box.left + (W / 2 + plan.x) * k, y: box.top + (H / 2 + plan.y) * k };
+  const turnAt = held ? held.at : placeRotateHandle({ cx: x + w / 2, cy: y + h / 2, width: w, height: h, rotation: lb.rotation, pivot }, area);
   return (
     <>
       {guides.v && <div className="guide v" style={{ left: box.left + box.width / 2, top: box.top, height: box.height, bottom: 'auto' }} />}
@@ -256,7 +331,12 @@ function TransformOverlay({ box }: { box: StageBox }) {
           (['n', 's', 'w', 'e'] as const).map((c) => (
             <div key={c} className={`sel-handle side ${c}`} onPointerDown={begin(c === 'w' || c === 'e' ? 'stretchX' : 'stretchY')} />
           ))}
-        <div className="sel-rotate" onPointerDown={begin('rotate')} />
+        {/* Moved (null: at its usual place over the box): the 1 px border and the handle's radius are taken off. */}
+        <div
+          className={turnAt ? 'sel-rotate moved' : 'sel-rotate'}
+          style={turnAt ? { left: turnAt.x - 1, top: turnAt.y - 6 } : undefined}
+          onPointerDown={begin('rotate')}
+        />
       </div>
     </>
   );
@@ -359,155 +439,8 @@ function Transport({ stageRef }: { stageRef: React.RefObject<HTMLDivElement | nu
         )}
         <IconButton icon="camera" className="transport-extra" title={withShortcut(t('menu.snapshot'), 'snapshot')} onClick={() => void saveSnapshot()} />
         <IconButton icon="fullscreen" className="transport-extra" title={t('preview.fullscreen')} onClick={toggleFullscreen} />
-        <TransportMenu items={more} />
+        <MoreMenu items={more} label={t('preview.more')} className="icon-btn transport-more" menuClassName="transport-menu" />
       </div>
     </div>
-  );
-}
-
-/**
- * «…» at the right end of the bar, shown in place of the buttons before it when the preview panel is
- * narrow (styles.css). Used like the app's other menus. Opened with the mouse, the focus stays on «…»
- * (as with the File and Edit menus), so Space still plays and pauses, Enter closes the menu again and
- * ↓ or ↑ go into it. Opened with the keys (Enter or ↓ on «…», ↑: at the last item), an item has the
- * focus: ↑ ↓ Home End move, Enter or Space chooses one. A press of the mouse never moves the focus
- * into the menu, so an item has it only from the keys and is then highlighted; while the keys are in
- * use, the item under the pointer takes the focus. Esc, a click elsewhere or leaving the window closes
- * the menu, and Tab leaves it. It is drawn in <body>, so a narrow or short preview panel never cuts it off.
- */
-function TransportMenu({ items }: { items: MenuEntry[] }) {
-  const t = useT();
-  // Open, and where the focus goes: the first or the last item (opened with the keys), or it stays on
-  // «…» (opened with the mouse).
-  const [open, setOpen] = useState<'first' | 'last' | 'button' | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  const button = useRef<HTMLButtonElement>(null);
-  const menu = useRef<HTMLDivElement>(null);
-  const label = t('preview.more');
-  const entries = () => [...(menu.current?.querySelectorAll<HTMLButtonElement>('.menu-item:not(:disabled)') ?? [])];
-  /** Focuses item j, counted round (-1: the last). */
-  const focusItem = (j: number) => {
-    const list = entries();
-    list[(j + list.length) % list.length]?.focus({ preventScroll: true });
-  };
-  const close = (refocus: boolean) => {
-    setOpen(null);
-    setPos(null);
-    if (refocus) button.current?.focus({ preventScroll: true });
-  };
-
-  // Above «…» with its right edge on the button's (below it when there is no room above), inside the
-  // window. Measured by its layout size (offsetWidth/Height): getBoundingClientRect would include the
-  // 99 % scale its pop-in animation (styles.css) has at this moment.
-  useLayoutEffect(() => {
-    if (!open || !menu.current || !button.current) return;
-    const b = button.current.getBoundingClientRect();
-    const w = menu.current.offsetWidth;
-    const h = menu.current.offsetHeight;
-    const left = Math.max(8, Math.min(b.right - w, window.innerWidth - w - 8));
-    const above = b.top - 6 - h;
-    setPos({ left, top: above >= 8 ? above : Math.max(8, Math.min(b.bottom + 6, window.innerHeight - h - 8)) });
-    if (open !== 'button') focusItem(open === 'last' ? -1 : 0);
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (!menu.current?.contains(target) && !button.current?.contains(target)) close(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    };
-    const gone = () => close(false);
-    window.addEventListener('pointerdown', onDown, true);
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('blur', gone);
-    window.addEventListener('resize', gone);
-    return () => {
-      window.removeEventListener('pointerdown', onDown, true);
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('blur', gone);
-      window.removeEventListener('resize', gone);
-    };
-  }, [open]);
-
-  // Keys inside the menu stay there: the timeline's shortcuts (Space plays, ← → step) do not run.
-  const onMenuKey = (e: React.KeyboardEvent) => {
-    if (e.key === 'Tab') {
-      // The focus goes back to «…», and Tab moves on from there as if the menu were not open.
-      close(true);
-      return;
-    }
-    // Only an item can have the focus here, and only from the keys (see onMouseDown below).
-    const list = entries();
-    const i = list.indexOf(document.activeElement as HTMLButtonElement);
-    if (e.key === 'ArrowDown') focusItem(i + 1);
-    else if (e.key === 'ArrowUp') focusItem(i < 0 ? -1 : i - 1);
-    else if (e.key === 'Home') focusItem(0);
-    else if (e.key === 'End') focusItem(-1);
-    else if (e.key === 'Enter' || e.key === ' ') list[i]?.click();
-    else if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-    e.preventDefault();
-    e.stopPropagation();
-  };
-
-  // While the keys are in use (an item has the focus), the item under the pointer takes it: the item
-  // highlighted is the one Enter chooses. Opened with the mouse, the focus stays on «…».
-  const onMenuPointerMove = (e: React.PointerEvent) => {
-    const item = (e.target as Element).closest<HTMLButtonElement>('.menu-item');
-    if (item && !item.disabled && item !== document.activeElement && menu.current?.contains(document.activeElement)) item.focus({ preventScroll: true });
-  };
-
-  return (
-    <>
-      <button
-        ref={button}
-        className={`icon-btn transport-more ${open ? 'active' : ''}`}
-        title={label}
-        aria-label={label}
-        aria-haspopup="true"
-        aria-expanded={!!open}
-        // A click of the mouse leaves the focus on «…»; a click from the keys (Space, where it is not
-        // the key that plays) puts it on the first item.
-        onClick={(e) => (open ? close(false) : setOpen(e.detail === 0 ? 'first' : 'button'))}
-        onKeyDown={(e) => {
-          // Tab away from «…» closes its menu, as Tab in the menu does.
-          if (e.key === 'Tab') {
-            if (open) close(false);
-            return;
-          }
-          // Not Space: on «…», as on every other button of the bar, it plays and pauses (commands.ts).
-          const how = e.key === 'ArrowUp' ? 'last' : e.key === 'ArrowDown' || e.key === 'Enter' ? 'first' : null;
-          if (!how) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (!open) setOpen(how);
-          // Open with the focus here (opened with the mouse): Enter closes it, as a click does; ↓ ↑ go in.
-          else if (e.key === 'Enter') close(true);
-          else focusItem(how === 'last' ? -1 : 0);
-        }}
-      >
-        <Icon name="more" size={18} />
-      </button>
-      {open &&
-        createPortal(
-          <div
-            ref={menu}
-            className="menu-dropdown transport-menu"
-            style={pos ?? { left: -9999, top: -9999 }}
-            onKeyDown={onMenuKey}
-            // A press of the mouse leaves the focus where it is: no item takes it unseen (a click still chooses).
-            onMouseDown={(e) => e.preventDefault()}
-            onPointerMove={onMenuPointerMove}
-          >
-            <MenuItems items={items} onDone={() => close(true)} />
-          </div>,
-          document.body,
-        )}
-    </>
   );
 }

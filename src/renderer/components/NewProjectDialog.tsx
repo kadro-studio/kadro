@@ -1,7 +1,7 @@
 // File → New: name, frame format (or "automatic": the first video decides) and frame rate.
 import { useState } from 'react';
 import { useT, type I18nKey } from '../i18n';
-import { createNewProject, openDialog } from '../store/actions';
+import { createNewProject, NEW_PROJECT_FPS as FPS, openDialog } from '../store/actions';
 import { usePrefs } from '../store/prefs';
 import { Icon } from '../ui/Icon';
 import { Modal } from './Modal';
@@ -14,7 +14,8 @@ interface Format {
   h: number;
 }
 
-const FORMATS: Format[] = [
+/** The ready shapes; the start panel shows the first three as cards. */
+export const FORMATS: Format[] = [
   { id: '1920x1080', title: 'np.youtube', sub: '16:9 · 1920×1080', w: 16, h: 9 },
   { id: '1080x1920', title: 'np.vertical', sub: '9:16 · 1080×1920', w: 9, h: 16 },
   { id: '1080x1080', title: 'np.square', sub: '1:1 · 1080×1080', w: 1, h: 1 },
@@ -22,10 +23,10 @@ const FORMATS: Format[] = [
   { id: '3840x2160', title: 'np.uhd', sub: '16:9 · 3840×2160', w: 16, h: 9 },
   { id: '2560x1080', title: 'np.cinema', sub: '21:9 · 2560×1080', w: 21, h: 9 },
 ];
-const FPS = [24, 25, 30, 50, 60];
 
-function Shape({ w, h }: { w: number; h: number }) {
-  const k = 44 / Math.max(w, h);
+/** A frame of w:h drawn as an outline, its longer side `size` pixels. */
+export function Shape({ w, h, size = 44 }: { w: number; h: number; size?: number }) {
+  const k = size / Math.max(w, h);
   return <div className="np-shape" style={{ width: w * k, height: h * k }} />;
 }
 

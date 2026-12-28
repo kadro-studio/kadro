@@ -1,8 +1,8 @@
 // A step that read a media file and failed (a preview proxy, an import, a tool), said in a few words
 // as the beat search says it, naming the file or clip; what ffmpeg or the system said goes to the
 // console. Its own lines ("[graph_0_in_0_0 @ 0x…] Error applying generic filter options.") mean
-// nothing to the user (AP-beat#3, round 2e). A step that writes a copy (a proxy, a tool) may fail on
-// that copy or in its encoder instead: said as such, not as a damaged file (round 2e review).
+// nothing to the user. A step that writes a copy (a proxy, a tool) may fail on
+// that copy or in its encoder instead: said as such, not as a damaged file.
 import { codedFailure, PROBLEM_TEXT, problemOf, WORKER_STOPPED, writeProblemOf } from '../core/readProblem';
 import { t, type I18nKey } from '../i18n';
 import { en } from '../i18n/en';
@@ -54,7 +54,7 @@ function reasonText(raw: string): string {
 /**
  * The Media panel's tooltip on «Формат не підтримується» for what ffmpeg said when the file's preview
  * could not be made (its runtime error, kept as ffmpeg said it), worded when shown, as a sentence:
- * «Файл пошкоджений або не відкривається» (round 2e review, e-beat-3). A path that is not a file of
+ * «Файл пошкоджений або не відкривається». A path that is not a file of
  * this computer was put in words there already (store/media.ts errText, in the language of then).
  */
 export function failReasonTitle(raw: string): string {

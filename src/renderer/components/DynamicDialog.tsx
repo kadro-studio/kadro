@@ -334,11 +334,11 @@ export function DynamicDialog({ onClose }: { onClose: () => void }) {
           // Even the first file was analysed without a beat (a held sound such as a tone or a pad bed, or none at all):
           // no file has one to give. Its grid is not taken (nor stored with the project); picked in the list by name, it
           // still is. The same when the list names the only music file («Music: tone.mp3»): the default is no choice of
-          // that file (AP-beat#1, round 2e).
+          // that file.
           const firstFile = first?.mediaId ? q.media.find((m) => m.id === first.mediaId) : undefined;
           // Music whose beat the user removed is not searched (it comes last, so it is first only without other music):
           // analysed now for this run, as the moves would analyse it (nothing is stored), so that the first Apply in a
-          // session answers as the next one does (round 2e review).
+          // session answers as the next one does.
           if (firstFile?.beatsOff) await gridFor(firstFile.id);
           if (firstFile && foundNoBeat(firstFile)) {
             toast(t('beat.noBeatIn', { name: firstFile.name }), 'error');

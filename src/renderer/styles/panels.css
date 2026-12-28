@@ -1,0 +1,204 @@
+/* The left rail and its menu, the row of buttons over the media files, and the card in the corner of the window. */
+
+/* A rail too short for its tabs of 48 px: they get lower, all alike, down to about 36 px. Shorter still, it scrolls by
+   whole tabs: as many of them as fit (at 36 px and the gap of 2 px) share its height without a rest, so at every stop
+   each tab is either whole or out of sight. */
+.rail {
+  container-type: size scroll-state;
+  scroll-snap-type: y mandatory;
+}
+.rail-btn {
+  --row: calc((100cqh + 2px) / round(down, (100cqh + 2px) / 38px, 1) - 2px);
+  flex: 0 1 48px;
+  height: auto;
+  min-height: var(--row);
+}
+.rail-btn:not(.rail-more) {
+  scroll-snap-align: start;
+  scroll-margin-top: 4px;
+}
+/* A tab scrolled out just above or below ends 2 px inside the rail's padding: a strip over the padding, coloured in its
+   outer half, hides that edge. It takes no room (its margins give back its height and the gap beside it), and it is only
+   coloured while tabs are out of sight on its side, so that it covers no focus ring. Below, "More" does the same when it
+   is there. */
+.rail::before,
+.rail:not(:has(> .rail-more))::after {
+  content: '';
+  flex: none;
+  position: sticky;
+  z-index: 1;
+  height: 4px;
+}
+.rail::before {
+  top: -4px;
+  margin: -4px 0 -2px;
+}
+.rail:not(:has(> .rail-more))::after {
+  bottom: -4px;
+  margin: -2px 0 -4px;
+}
+@container scroll-state(scrollable: top) {
+  .rail::before {
+    background: linear-gradient(var(--panel) 50%, transparent 50%);
+  }
+}
+@container scroll-state(scrollable: bottom) {
+  .rail::after {
+    background: linear-gradient(transparent 50%, var(--panel) 50%);
+  }
+}
+
+/* "More" at the bottom of the rail in Simple mode. In a rail that scrolls it stays in sight over the tabs, in the place
+   of one: it is opaque, and its shadows cover the gap above it, its rounded corners and the rail's padding: under it, and
+   at its left, where the red mark of an open tab behind it stands. The hover and active backgrounds of .rail-btn still
+   win. (The offset of a sticky element is counted from inside the padding, so 0 is 4 px from the rail's edge.) */
+.rail-more {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
+  background: var(--panel);
+  box-shadow:
+    0 0 0 2px var(--panel),
+    0 4px 0 var(--panel),
+    -4px 0 0 var(--panel);
+}
+/* A line over "More" while there are more tabs behind it. */
+@container scroll-state(scrollable: bottom) {
+  .rail-more {
+    box-shadow:
+      0 0 0 1px var(--panel),
+      0 4px 0 var(--panel),
+      -4px 0 0 var(--panel),
+      0 -2px 0 var(--border-strong);
+  }
+}
+/* A tab reached with the keys scrolls clear of "More" (as high as the tab itself, with the gap and the padding). */
+.rail:has(> .rail-more) > .rail-btn:not(.rail-more) {
+  scroll-margin-bottom: calc(var(--row) + 6px);
+}
+/* The ring of a tab reached with the keys stands inside the tab: around it, "More" and its shadows would cover its lower edge. */
+.rail-btn:focus-visible {
+  outline-offset: -2px;
+}
+/* The three dots, as heavy as the strokes of the other icons. */
+.rail-more svg {
+  stroke-width: 3;
+}
+/* The red mark says which tab is open: only while one of the menu's tabs is, not while just the menu is. */
+.rail-more:not(.here)::before {
+  content: none;
+}
+.rail-menu {
+  min-width: 180px;
+}
+
+/* A text sample wider than its card stands in the middle of it, where it is then drawn smaller, not at its left edge. */
+.text-visual {
+  grid-template-columns: 100%;
+}
+
+/* A narrow panel, down to the narrowest (about 106 px of room): nothing in it is wider than that room. A row that does not
+   fit gives its text a line of its own and puts the icon and the buttons under it, a button's words take two lines, small
+   type makes room for the longest words, and what is still too long ends in an ellipsis. From 240 px on, everything stands on
+   one row. */
+@container leftpanel (width < 240px) {
+  .panel-body .btn,
+  .panel-body .btn.small {
+    max-width: 100%;
+    height: auto;
+    min-height: 28px;
+    padding: 2px 6px;
+    white-space: normal;
+  }
+  .panel-body .btn.small {
+    min-height: 24px;
+  }
+  .panel-body .btn > svg {
+    flex: none;
+  }
+  /* Beside these icons a long word would not fit. */
+  .tpl-banner > svg,
+  .ws-top > .btn > svg,
+  .mods-section-title .btn:first-child > svg {
+    display: none;
+  }
+  .panel-body .panel-hint,
+  .mods-section-title,
+  .preset-label {
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+  .mod-row .mod-name {
+    font-size: 12px;
+  }
+  .adjustment-card {
+    padding: 6px 2px;
+  }
+  .panel-body .chip {
+    padding-inline: 8px;
+  }
+  .panel-body .text-input:placeholder-shown,
+  .panel-body .select {
+    text-overflow: ellipsis;
+  }
+  .tpl-banner,
+  .media-tip,
+  .library-row,
+  .mod-row,
+  .ws-sign,
+  .ws-row {
+    flex-wrap: wrap;
+  }
+  .tpl-banner > span,
+  .media-tip > span,
+  .library-row-text,
+  .mod-row .mod-info {
+    order: -1;
+    flex: 1 0 100%;
+  }
+  .media-tip > .icon-btn,
+  .library-row > .btn,
+  .mod-row > :last-child {
+    margin-left: auto;
+  }
+  .ws-row > .select {
+    flex: 1 0 100%;
+  }
+  .ws-account {
+    max-width: calc(100% + 7px);
+    white-space: normal;
+    text-align: left;
+  }
+  .ws-account svg {
+    flex: none;
+  }
+}
+
+/* The three buttons stay on one row in the default panel (390 px), also in Russian and beside a scrollbar: there is
+   room for 276 px, and the row is about 272 px wide. A narrower panel still wraps them. */
+.media-panel > .panel-toolbar {
+  column-gap: 2px;
+}
+.media-panel > .panel-toolbar .btn {
+  padding: 0 3px;
+  gap: 2px;
+}
+
+/* The card about Simple mode has several sentences: its buttons get a row of their own under them. */
+.update-banner.news {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  width: 440px;
+  padding: 12px 10px 12px 14px;
+}
+.update-banner.news .update-text {
+  flex: 1 1 0;
+  gap: 4px;
+  line-height: 1.4;
+}
+.news-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}

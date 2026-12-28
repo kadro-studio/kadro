@@ -1,5 +1,5 @@
-// The «Weak PC» switch (batch B, B5): turns the existing light settings on together and gives back the user's own
-// values when it is turned off. Its state lives here, not in prefs.ts (design-b5.md). Only existing setters are used.
+// The «Weak PC» switch: turns the existing light settings on together and gives back the user's own
+// values when it is turned off. Its state lives here, not in prefs.ts. Only existing setters are used.
 import { create } from 'zustand';
 import { makeEditingProxies } from './media';
 import { setPerfMode, setPrefs, usePrefs } from './prefs';
