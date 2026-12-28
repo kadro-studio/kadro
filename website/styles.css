@@ -2122,3 +2122,60 @@ button.btn:disabled {
 .warn-link a { color: var(--dim); text-decoration: underline #4a4a52; text-underline-offset: 2px; }
 .warn-link a:hover { color: var(--text); }
 #faq-warning { scroll-margin-top: 88px; }
+
+/* What the Portable file is, under the download buttons. */
+.portable-note {
+  margin-top: 6px;
+}
+
+/* "Your first video in 5 steps" on the home page: numbered cards in one column. */
+#first-video {
+  scroll-margin-top: 88px;
+}
+/* The features section above already leaves the space between them. */
+.first-video {
+  padding-top: 0;
+}
+.steps {
+  counter-reset: step;
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.steps > li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  column-gap: 18px;
+  padding: 22px 26px;
+}
+.steps > li::before {
+  content: counter(step);
+  grid-row: 1 / span 2;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(255, 59, 79, 0.3);
+  border-radius: 12px;
+  background: rgba(255, 59, 79, 0.12);
+  color: var(--accent-hi);
+  font-size: 18px;
+  font-weight: 750;
+  line-height: 1;
+}
+.steps h3 {
+  margin: 0 0 6px;
+}
+.steps h3,
+.steps p {
+  grid-column: 2;
+}
+@media (max-width: 480px) {
+  .steps > li {
+    column-gap: 14px;
+    padding: 18px;
+  }
+}
