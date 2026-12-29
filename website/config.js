@@ -43,7 +43,7 @@ window.KADRO_SITE = {
       name: { uk: 'Криптовалюта', ru: 'Криптовалюта', en: 'Crypto' },
       note: { uk: 'USDT, ETH, BTC', ru: 'USDT, ETH, BTC', en: 'USDT, ETH, BTC' },
       wallets: [
-        { coin: 'USDT / TRX', network: 'Tron (TRC-20)', address: 'TUENDtcfmfZePhUFW528QZdw6NTGV8hDBG' },
+        { coin: 'USDT / TRX', network: 'Tron (TRC-20)', address: 'TRqfbR5j8Ad1qrqj6UvNCHnCH8g7YwhYd1' },
         { coin: 'ETH / USDT', network: 'Ethereum (ERC-20)', address: '0x27E17c99A0E9F0c3Bf02f229C9057E731F6755B8' },
         { coin: 'BTC', network: 'Bitcoin', address: 'bc1qfzl0ltl60h8xpe8k24kssxceeya46jj2mf4jav' },
       ],
